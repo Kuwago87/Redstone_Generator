@@ -1,0 +1,47 @@
+fuel:
+  shard-seconds: 30
+  small-bud-seconds: 60
+  medium-bud-seconds: 120
+  large-bud-seconds: 240
+  cluster-seconds: 480
+# Fuel is energy: a shard is worth 30 energy, a cluster 480 (values above).
+# A running generator uses energy every second depending on its load:
+energy:
+  # with nothing connected
+  idle: 0.5
+  # for each linked block that is powered (continuous links that are on, and pulse links)
+  per-link: 0.1
+  # other plugins (Energy Force Field) add their own load - see their config
+tank:
+  # how many items each of the 9 tank slots can hold (1-64)
+  max-per-slot: 64
+hoppers:
+  # hoppers pointing into a generator (from above or the side) feed amethyst into its tank
+  enabled: true
+pulse:
+  # how often pulse links get a pulse
+  interval-seconds: 1
+  # how long each pulse lasts, in ticks (20 ticks = 1 second, minimum 6)
+  duration-ticks: 10
+zone:
+  default-radius: 8
+  min-radius: 2
+  max-radius: 50
+gui:
+  # grey glass panes in the unused slots (leave off when the skin draws the background)
+  filler: false
+  skin:
+    # shows your resource pack skin on the generator window (needs the font file from the pack)
+    enabled: true
+    font: "redstonegenerator:gui"
+    glyph: "\uE000"
+    shift: "\uF808"
+    # the generator's name ("Redstone Generator #N") drawn on top of the skin
+    show-name: true
+    # pixels to step back after the skin so the name starts at the left of the window
+    # (176-wide art needs 169; raise it to move the name left, lower it to move it right)
+    name-shift: 169
+    name-color: "#ffffff"
+    # the energy info slot (bottom-left) uses this item model from the pack so it's invisible and only its
+    # tooltip shows (assets/redstonegenerator/items/blank.json). "" = show it as an amethyst cluster
+    info-model: "redstonegenerator:blank"

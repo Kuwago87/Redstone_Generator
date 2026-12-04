@@ -1,0 +1,144 @@
+package me.tony.redstonegenerator;
+
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import org.bukkit.Bukkit;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
+import org.bukkit.plugin.java.JavaPlugin;
+
+public final class RedstoneGeneratorPlugin extends JavaPlugin {
+
+    private GeneratorManager manager;
+
+    @Override
+    public void onEnable() {
+        saveDefaultConfig();
+        migrateEnergyConfig();
+        manager = new GeneratorManager(this);
+        manager.load();
+        getServer().getPluginManager().registerEvents(new GeneratorListener(manager), this);
+        // once per second: burn fuel
+        getServer().getScheduler().runTaskTimer(this, manager::tick, 20L, 20L);
+        // hoppers pointing into a generator feed its tank (vanilla hopper speed: one item every 8 ticks)
+        getServer().getScheduler().runTaskTimer(this, manager::feedFromHoppers, 8L, 8L);
+    }
+
+    public GeneratorManager getManager() {
+        return manager;
+    }
+
+    /**
+     * API for other plugins (Energy Force Field looks this method up by name): true if a running
+     * generator's zone overlaps the given box of blocks.
+     */
+    public boolean powersArea(org.bukkit.World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        return manager != null && manager.powersArea(world, minX, minY, minZ, maxX, maxY, maxZ);
+    }
+
+    /**
+     * API for other plugins (Energy Force Field calls this by name): makes their blocks linkable as
+     * continuous contraptions that controls (levers, buttons, plates) can switch.
+     */
+    public void registerExternalTarget(String name, java.util.function.Predicate<org.bukkit.block.Block> isTarget,
+                                       java.util.function.BiPredicate<Player, org.bukkit.block.Block> mayLink,
+                                       java.util.function.BiConsumer<org.bukkit.block.Block, Boolean> apply) {
+        if (manager != null) manager.registerExternal(name, isTarget, mayLink, apply);
+    }
+
+    /**
+     * API for other plugins (Energy Force Field calls this by name): a linked block of theirs was switched
+     * by hand, so move its switches to match. Returns false if that isn't possible right now.
+     */
+    public boolean setExternalState(org.bukkit.block.Block target, boolean on) {
+        return manager != null && manager.requestExternalState(target, on);
+    }
+
+    /**
+     * API for other plugins' menus (Energy Force Field's generator info slot): generators wired to a block
+     * matching linkMatch, or whose zone overlaps the box. See GeneratorManager#describeGenerators.
+     */
+    public java.util.List<java.util.Map<String, Object>> describeGenerators(org.bukkit.World world,
+            int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+            java.util.function.Predicate<org.bukkit.block.Block> linkMatch) {
+        return manager == null ? java.util.List.of()
+                : manager.describeGenerators(world, minX, minY, minZ, maxX, maxY, maxZ, linkMatch);
+    }
+
+    /**
+     * API for other plugins (Energy Force Field calls this by name): adds their power draw. The supplier
+     * runs once a second; see GeneratorManager#registerLoadSource for the map keys.
+     */
+    public void registerLoadSource(String name,
+            java.util.function.Supplier<java.util.List<java.util.Map<String, Object>>> consumers) {
+        if (manager != null) manager.registerLoadSource(name, consumers);
+    }
+
+    /**
+     * API for other plugins (The Gate calls this by name): energy of the generator that would pay for
+     * something in this box, -1 if no running generator covers it.
+     */
+    public int availableEnergy(org.bukkit.World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                               java.util.function.Predicate<org.bukkit.block.Block> linkMatch) {
+        return manager == null ? -1 : manager.availableEnergy(world, minX, minY, minZ, maxX, maxY, maxZ, linkMatch);
+    }
+
+    /**
+     * API for other plugins (The Gate calls this by name when dialing): takes a one-time amount of energy
+     * from the generator that pays for this box. False (nothing taken) if there isn't enough.
+     */
+    public boolean drawEnergy(org.bukkit.World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                              int amount, java.util.function.Predicate<org.bukkit.block.Block> linkMatch) {
+        return manager != null && manager.drawEnergy(world, minX, minY, minZ, maxX, maxY, maxZ, amount, linkMatch);
+    }
+
+    /** Adds the energy settings to a config.yml written by an older version (keeps its comments). */
+    private void migrateEnergyConfig() {
+        if (getConfig().isSet("energy")) return;
+        java.io.File f = new java.io.File(getDataFolder(), "config.yml");
+        if (!f.isFile()) return;
+        String nl = System.lineSeparator();
+        try (java.io.FileWriter w = new java.io.FileWriter(f, true)) {
+            w.write(nl + "# --- Added automatically by a RedstoneGenerator update ---" + nl);
+            w.write("# Fuel is energy: a shard is worth 30 energy, a cluster 480 (see fuel above)." + nl);
+            w.write("# A running generator uses energy every second depending on its load:" + nl);
+            w.write("energy:" + nl);
+            w.write("  # with nothing connected" + nl);
+            w.write("  idle: 0.5" + nl);
+            w.write("  # for each linked block that is powered (continuous links that are on, and pulse links)" + nl);
+            w.write("  per-link: 0.1" + nl);
+            w.write("  # other plugins (Energy Force Field) add their own load - see their config" + nl);
+        } catch (java.io.IOException ex) {
+            getLogger().log(java.util.logging.Level.WARNING, "Could not add the energy settings to config.yml", ex);
+            return;
+        }
+        reloadConfig();
+    }
+
+    @Override
+    public void onDisable() {
+        if (manager != null) manager.shutdown();
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        if (args.length >= 1 && args[0].equalsIgnoreCase("give")) {
+            Player target = args.length >= 2
+                    ? Bukkit.getPlayerExact(args[1])
+                    : (sender instanceof Player p ? p : null);
+            if (target == null) {
+                sender.sendMessage(Component.text("Specify an online player.", NamedTextColor.RED));
+                return true;
+            }
+            target.getInventory()
+                    .addItem(manager.createItem(0, manager.defaultRadius()))
+                    .values()
+                    .forEach(left -> target.getWorld().dropItemNaturally(target.getLocation(), left));
+            sender.sendMessage(Component.text("Gave a Redstone Generator to " + target.getName(), NamedTextColor.GREEN));
+            return true;
+        }
+        sender.sendMessage(Component.text("Usage: /" + label + " give [player]", NamedTextColor.YELLOW));
+        return true;
+    }
+}

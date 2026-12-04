@@ -1,0 +1,162 @@
+# Redstone Generator
+
+A Paper plugin that adds an amethyst-fuelled **Redstone Generator** block. A
+running generator powers the contraptions linked to it inside its zone -
+doors, lamps, pistons, rails, crafters, dispensers... - and lets switches in a
+control room turn single contraptions on and off. It is also the power source
+for **Energy Force Field** and **The Gate** when those are installed.
+
+Version **1.1.0** - Paper / Paper API **26.3**.
+
+## Requirements
+
+- Paper (or a Paper fork) for Minecraft / Paper API **26.3**
+- JDK 25 and Maven 3.9+ to build
+- Optional: the UD Refined resource pack for the menu skin
+
+## Building
+
+```
+mvn clean package
+```
+
+The jar is `target/RedstoneGenerator.jar`. Drop it into `plugins/` and
+(re)start the server.
+
+## Getting started
+
+1. `/rgen give [player]` (op / `redstonegenerator.admin`) gives a Redstone
+   Generator item. Place it like a block (it's a netherite block).
+2. **Right-click** the generator to open its menu. **Sneak + right-click** with
+   an empty hand picks it up again (its links are not kept; tank fuel drops).
+   Breaking it also gives the item back and drops the tank's fuel.
+3. Put **amethyst** in the tank (top row) and switch it **on**.
+
+## The menu
+
+| Row | Slots |
+|---|---|
+| Top | **Fuel tank** - 9 slots, up to 64 items each (`tank.max-per-slot`) |
+| Middle | free (the resource pack skin draws its artwork here) |
+| Bottom | **Energy info** (first slot) - then Power, Zone radius, Continuous links, Control links, Pulse links |
+
+- **Energy info**: hover the bottom-left slot - total energy (burning + in the
+  tank), current load, time left at that load, and the crystal values. With
+  the skin it's invisible (a blank item model from the pack); without it, it's
+  an amethyst cluster.
+- **Power**: switch the generator on/off.
+- **Zone radius**: left-click +1, right-click -1 (`zone.min-radius` to
+  `zone.max-radius`). Only blocks inside this cube can be linked, and other
+  plugins' things inside it can be powered.
+
+## Fuel and energy
+
+Fuel is energy. Each crystal is worth (`fuel.*`):
+
+| Shard | Small bud | Medium bud | Large bud | Cluster |
+|---|---|---|---|---|
+| 30 | 60 | 120 | 240 | 480 |
+
+A running generator uses energy **every second, depending on its load**:
+
+| What | Energy / second |
+|---|---|
+| Generator on, nothing connected | `energy.idle` (0.5) |
+| Each linked block that is powered (continuous links that are on, and pulse links) | `energy.per-link` (0.1) |
+| Energy Force Field: each raised field / beacon | see EFF's `power-draw.*` |
+| The Gate: an open outgoing wormhole | see The Gate's `RedstoneGenerator.WormholeLoad` |
+| The Gate: dialing | a one-time cost (distance based) |
+
+Fractions carry over (0.1/s burns 1 energy every 10 seconds). A full tank of
+clusters is 9 x 64 x 480 = **276,480 energy** - about 6 days idle, or ~6 hours
+at a heavy 12 energy/s load. When the tank runs dry the generator switches
+off and everything it powers turns off.
+
+### Hoppers
+
+A hopper **pointing into** the generator (from above or the side) feeds fuel
+into the tank at vanilla hopper speed (one item every 8 ticks). Only amethyst
+moves; a full tank leaves items waiting in the hopper; a hopper locked by
+redstone doesn't feed. Turn it off with `hoppers.enabled: false`.
+
+## Links
+
+Click an **Edit ... links** button, then **left-click** blocks in the zone to
+link / unlink them. **Left-click the generator** to finish. Linked blocks are
+marked with particles while you edit.
+
+- **Continuous links** - kept powered while the generator runs: doors,
+  trapdoors, lamps, copper bulbs, rails, pistons, other plugins' blocks
+  (force field lecterns and beacons, gate DHDs). A **lever** linked here
+  switches the generator itself.
+- **Pulse links** - pulsed every `pulse.interval-seconds` while it runs:
+  crafters, dispensers, droppers, pistons, or anything from continuous mode.
+  They need one free air block next to them.
+- **Control links** - a pressure plate, button, lever or observer that
+  switches **just one contraption** (a continuous or pulse link) on and off:
+  click the control, then the contraptions it switches. Plate = on while
+  pressed, lever = on while up, button / observer = each press flips it.
+
+### Daisy-chaining switches
+
+To add another switch for the same contraptions: in control mode select a
+control that is already linked, then click a new control - it switches the
+same contraptions. Sneak to chain onto a control that is already in use.
+
+## Other plugins
+
+RedstoneGenerator offers a small API that other plugins call by reflection
+(no compile dependency either way):
+
+- **Energy Force Field** - fields need a running generator covering them,
+  draw energy while raised, and their lecterns / beacons can be linked as
+  contraptions (two-way: toggling the field by hand moves the switch).
+- **The Gate** - the dialing gate needs a running generator, dialing costs
+  energy by distance, an open wormhole draws energy, and a gate's **DHD**
+  can be linked so a switch opens/closes the **iris**.
+
+For plugin authors, on `RedstoneGeneratorPlugin`: `powersArea`,
+`registerExternalTarget`, `setExternalState`, `describeGenerators`,
+`registerLoadSource`, `availableEnergy`, `drawEnergy`.
+
+## Menu skin (resource pack)
+
+The generator window can use a custom background from the resource pack:
+`assets/redstonegenerator/font/gui.json` pointing at
+`textures/gui/container/generator.png` (176-wide 1x art on a 256x256 canvas),
+plus `assets/redstonegenerator/items/blank.json` for the invisible energy
+slot. Players without the pack see a missing-character box - set
+`gui.skin.enabled: false` if you don't push the pack to everyone.
+
+## Permissions
+
+| Node | Default | Grants |
+|---|---|---|
+| `redstonegenerator.use` | everyone | Open and use generators |
+| `redstonegenerator.admin` | op | `/rgen give [player]` |
+
+## Configuration (`config.yml`)
+
+- `fuel.*` - energy per crystal
+- `energy.idle` / `energy.per-link` - load per second
+- `tank.max-per-slot` - items per tank slot (1-64)
+- `hoppers.enabled` - hoppers feed the tank
+- `pulse.interval-seconds` / `pulse.duration-ticks` - pulse links
+- `zone.default-radius` / `min-radius` / `max-radius`
+- `gui.filler` - grey panes in unused slots (off while the skin draws them)
+- `gui.skin.*` - font, glyph, shift, name position / colour, `info-model`
+
+Older config files get new sections (like `energy`) added automatically.
+
+## Changes in 1.1.0
+
+- **Energy system**: generators drain by load instead of 1 per second.
+- **Bigger tank**: the whole first row (9 slots); the tank time limit
+  (`tank.max-hours`) was removed - only the per-slot limit remains.
+- **Hoppers** feed the tank.
+- **Daisy-chaining** switches onto existing controls.
+- **Menu**: all buttons on the bottom row, invisible energy-info slot,
+  resource pack skin.
+- **API for other plugins**: power checks, external contraptions with
+  two-way sync, generator info, load sources and one-time energy draws -
+  used by Energy Force Field and The Gate.

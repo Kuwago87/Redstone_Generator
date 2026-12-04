@@ -1,0 +1,406 @@
+package me.tony.redstonegenerator;
+
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import org.bukkit.GameMode;
+import org.bukkit.Material;
+import org.bukkit.Sound;
+import org.bukkit.Tag;
+import org.bukkit.block.Block;
+import org.bukkit.entity.Player;
+import org.bukkit.event.Event;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockPistonExtendEvent;
+import org.bukkit.event.block.BlockPistonRetractEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.block.BlockRedstoneEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.inventory.ClickType;
+import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.ItemStack;
+
+public final class GeneratorListener implements Listener {
+
+    private final GeneratorManager manager;
+
+    public GeneratorListener(GeneratorManager manager) {
+        this.manager = manager;
+    }
+
+    // ---------- placing / breaking ----------
+    @EventHandler(ignoreCancelled = true)
+    public void onPlace(BlockPlaceEvent e) {
+        if (!manager.isGeneratorItem(e.getItemInHand())) return;
+        manager.register(e.getBlockPlaced(), e.getItemInHand());
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onBreak(BlockBreakEvent e) {
+        Player p = e.getPlayer();
+        if (manager.isEditing(p)) { // never break blocks while linking
+            e.setCancelled(true);
+            p.sendActionBar(Component.text("Finish linking first (left-click the generator).", NamedTextColor.RED));
+            return;
+        }
+        Block b = e.getBlock();
+        if (manager.isManagedSpot(b)) { // the hidden redstone block of a contraption
+            e.setCancelled(true);
+            p.sendActionBar(Component.text("That redstone block powers a contraption. Unlink it or switch the generator off.",
+                    NamedTextColor.RED));
+            return;
+        }
+        if (!manager.isGenerator(b)) return;
+        GeneratorManager.State s = manager.read(b);
+        manager.unregister(b); // also drops the fuel in the tank
+        if (p.getGameMode() != GameMode.CREATIVE) {
+            e.setDropItems(false);
+            b.getWorld().dropItemNaturally(b.getLocation().add(0.5, 0.5, 0.5), manager.createItem(s.fuel(), s.radius()));
+        }
+    }
+
+    // ---------- clicking blocks ----------
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onInteract(PlayerInteractEvent e) {
+        Player p = e.getPlayer();
+        if (e.getAction() == Action.LEFT_CLICK_BLOCK) {
+            handleLinkClick(e, p);
+            return;
+        }
+        if (e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+
+        Block b = e.getClickedBlock();
+        if (b == null || !manager.isGenerator(b)) return;
+
+        boolean holding = !p.getInventory().getItemInMainHand().getType().isAir();
+        if (p.isSneaking() && holding) return; // let the player place blocks against it
+
+        e.setCancelled(true);
+        if (e.getHand() != EquipmentSlot.HAND) return;
+
+        if (!p.hasPermission("redstonegenerator.use")) {
+            p.sendMessage(Component.text("You can't use this.", NamedTextColor.RED));
+            return;
+        }
+
+        if (p.isSneaking()) { // quick pick-up (breaking it normally works too). Links are not kept.
+            GeneratorManager.State s = manager.read(b);
+            manager.unregister(b); // drops the fuel in the tank
+            b.setType(Material.AIR);
+            p.getInventory().addItem(manager.createItem(s.fuel(), s.radius()))
+                    .values().forEach(left -> p.getWorld().dropItemNaturally(p.getLocation(), left));
+            return;
+        }
+
+        manager.pruneStale(b);
+        p.openInventory(new GeneratorGui(b.getLocation(), manager.read(b), manager).getInventory());
+    }
+
+    /** Left-click in edit mode: link/unlink the clicked block, or finish if it's the generator. */
+    private void handleLinkClick(PlayerInteractEvent e, Player p) {
+        GeneratorManager.Edit edit = manager.editSession(p);
+        if (edit == null) return;
+        e.setCancelled(true); // never break the block you click while linking
+        if (e.getHand() != EquipmentSlot.HAND) return;
+
+        Block gen = edit.gen().getBlock();
+        if (!manager.isGenerator(gen)) {
+            manager.stopEditing(p);
+            p.sendActionBar(Component.text("The generator is gone, edit mode ended.", NamedTextColor.RED));
+            return;
+        }
+        Block clicked = e.getClickedBlock();
+        if (clicked == null) return;
+
+        if (clicked.equals(gen)) {
+            manager.stopEditing(p);
+            p.sendActionBar(Component.text("Finished linking.", NamedTextColor.GREEN));
+            return;
+        }
+
+        if (edit.mode() == GeneratorManager.Mode.CONTROL) {
+            handleControlClick(p, edit, gen, clicked);
+            return;
+        }
+
+        boolean pulse = edit.mode() == GeneratorManager.Mode.PULSE;
+        Block target = manager.normalize(clicked);
+        if (!manager.isLinkable(target, pulse)) {
+            String msg;
+            if (manager.isControl(target) && target.getType() != Material.LEVER) {
+                msg = "That's a control, not a contraption. Use \"Edit control links\": select it, then click the contraption it should switch.";
+            } else if (!pulse && manager.isLinkable(target, true)) {
+                msg = "That block needs a pulse. Use \"Edit pulse links\" for it.";
+            } else if (pulse && manager.isExternal(target)) {
+                msg = "That block can't take pulses. Use \"Edit continuous links\" for it.";
+            } else if (pulse) {
+                msg = "Only crafters, dispensers, droppers, pistons, doors, trapdoors, lamps, copper bulbs, rails and levers can be pulse-linked.";
+            } else {
+                msg = "Only doors, trapdoors, lamps, copper bulbs, rails, pistons and levers can be linked"
+                        + (manager.externalNames().isEmpty() ? "." : " (plus blocks from " + String.join(", ", manager.externalNames()) + ").");
+            }
+            p.sendActionBar(Component.text(msg, NamedTextColor.RED));
+            return;
+        }
+        GeneratorManager.State s = manager.read(gen);
+        if (!manager.inZone(gen, s.radius(), target)) {
+            p.sendActionBar(Component.text("Outside the zone (radius " + s.radius() + ").", NamedTextColor.RED));
+            return;
+        }
+        if (!manager.isLinked(gen, target, pulse)) {
+            if (manager.isLinked(gen, target, !pulse)) {
+                p.sendActionBar(Component.text("Already linked as " + (pulse ? "continuous" : "pulse")
+                        + ". Unlink it there first.", NamedTextColor.RED));
+                return;
+            }
+            if (manager.isUsedAsControl(gen, target)) {
+                p.sendActionBar(Component.text("That block is already used as a control. Unlink it in \"Edit control links\" first.",
+                        NamedTextColor.RED));
+                return;
+            }
+        }
+
+        if (!manager.isLinked(gen, target, pulse) && !manager.mayLinkExternal(p, target)) {
+            p.sendActionBar(Component.text("You can't link that - it belongs to someone else.", NamedTextColor.RED));
+            return;
+        }
+
+        boolean linked = manager.toggleLink(gen, target, pulse);
+        manager.refreshLabels(p, gen);
+        GeneratorManager.State after = manager.read(gen);
+        int count = pulse ? after.pulseLinks().size() : after.links().size();
+        p.sendActionBar(Component.text((linked ? "Linked" : "Unlinked") + " (" + count + " linked)",
+                linked ? NamedTextColor.GREEN : NamedTextColor.GOLD));
+        p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 1f, linked ? 1.4f : 0.8f);
+    }
+
+    /**
+     * Control mode: click a control (plate, button, lever) or a contraption to select it, then click the other
+     * kind to link/unlink. Clicking the same kind again switches the selection.
+     */
+    private void handleControlClick(Player p, GeneratorManager.Edit edit, Block gen, Block clicked) {
+        GeneratorManager.State s = manager.read(gen);
+        Block target = manager.normalize(clicked);
+        GeneratorManager.BlockPos pos = GeneratorManager.BlockPos.of(target);
+
+        boolean isControl = manager.isControlCandidate(gen, target);
+        boolean isTarget = manager.isGateTarget(gen, target);
+        if (!isControl && !isTarget) {
+            p.sendActionBar(Component.text("Click a pressure plate, button, lever or observer, or a contraption already linked to this generator.",
+                    NamedTextColor.RED));
+            return;
+        }
+        if (!manager.inZone(gen, s.radius(), target)) {
+            p.sendActionBar(Component.text("Outside the zone (radius " + s.radius() + ").", NamedTextColor.RED));
+            return;
+        }
+
+        GeneratorManager.BlockPos sel = edit.selected();
+        if (sel != null && sel.equals(pos)) { // click the selected block again: deselect
+            edit.select(null);
+            manager.refreshLabels(p, gen);
+            p.sendActionBar(Component.text("Selection cleared.", NamedTextColor.GOLD));
+            return;
+        }
+
+        Block selBlock = sel == null ? null : gen.getWorld().getBlockAt(sel.x(), sel.y(), sel.z());
+        boolean selIsControl = selBlock != null && manager.isControlCandidate(gen, selBlock);
+        boolean selIsTarget = selBlock != null && manager.isGateTarget(gen, selBlock);
+        boolean selValid = selIsControl || selIsTarget;
+
+        // Daisy chain: a linked control is selected and another control is clicked -> the new one switches
+        // everything the selected one does. Automatic for a fresh control; sneak to do it to one already in use.
+        if (selIsControl && isControl && manager.controlledCount(gen, selBlock) > 0
+                && (p.isSneaking() || !manager.isUsedAsControl(gen, target))) {
+            int added = manager.chainControl(gen, selBlock, target);
+            manager.refreshLabels(p, gen);
+            if (added > 0) {
+                p.sendActionBar(Component.text("Chained: this control now also switches " + added + " contraption"
+                        + (added == 1 ? "" : "s") + " of the selected one.", NamedTextColor.GREEN));
+                p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 1f, 1.4f);
+            } else {
+                p.sendActionBar(Component.text("This control already switches everything the selected one does.",
+                        NamedTextColor.GOLD));
+            }
+            return;
+        }
+
+        if (!selValid || selIsControl == isControl) { // nothing selected, or same kind: (re)select
+            edit.select(pos);
+            manager.refreshLabels(p, gen);
+            p.sendActionBar(Component.text(isControl
+                    ? (manager.controlledCount(gen, target) > 0
+                        ? "Control selected. Click contraptions to link/unlink, or a new control to chain it."
+                        : "Control selected. Now click the contraptions it should switch.")
+                    : "Contraption selected. Now click the controls that should switch it.", NamedTextColor.LIGHT_PURPLE));
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 1f, 1.2f);
+            return;
+        }
+
+        Block controlBlock = isControl ? target : selBlock;
+        Block contraptionBlock = isControl ? selBlock : target;
+        boolean linked = manager.toggleControl(gen, controlBlock, contraptionBlock);
+        manager.refreshLabels(p, gen);
+        p.sendActionBar(Component.text(linked ? "Control linked to the contraption." : "Control unlinked from the contraption.",
+                linked ? NamedTextColor.GREEN : NamedTextColor.GOLD));
+        p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 1f, linked ? 1.4f : 0.8f);
+    }
+
+    /** Levers and buttons: a lever linked to the generator switches it, and levers/buttons can be controls. */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onControlUse(PlayerInteractEvent e) {
+        if (e.getAction() != Action.RIGHT_CLICK_BLOCK || e.getHand() != EquipmentSlot.HAND) return;
+        if (e.useInteractedBlock() == Event.Result.DENY) return;
+        Block b = e.getClickedBlock();
+        if (b == null) return;
+        if (b.getType() == Material.LEVER) {
+            manager.syncFromLeverLater(e.getPlayer(), b);
+            manager.controlChangedLater(b);
+        } else if (Tag.BUTTONS.isTagged(b.getType())) {
+            manager.buttonPressed(b);
+        }
+    }
+
+    /** Pressure plates and observers: update the contraptions they control. */
+    @EventHandler
+    public void onRedstone(BlockRedstoneEvent e) {
+        Block b = e.getBlock();
+        Material m = b.getType();
+        if (m == Material.OBSERVER) { // an observer pulse switches its contraptions on/off
+            if (e.getOldCurrent() == 0 && e.getNewCurrent() > 0) manager.observerPulsed(b);
+            return;
+        }
+        if (!Tag.PRESSURE_PLATES.isTagged(m)) return;
+        if ((e.getOldCurrent() > 0) == (e.getNewCurrent() > 0)) return;
+        manager.controlChangedLater(b);
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent e) {
+        manager.stopEditing(e.getPlayer());
+    }
+
+    // ---------- GUI clicks ----------
+    // Every click on the GUI is cancelled and handled by hand, so the tank can never be bypassed or duplicated.
+    @EventHandler
+    public void onClick(InventoryClickEvent e) {
+        if (!(e.getView().getTopInventory().getHolder(false) instanceof GeneratorGui gui)) return;
+        if (!(e.getWhoClicked() instanceof Player p)) return;
+
+        int raw = e.getRawSlot();
+        boolean inTop = raw >= 0 && raw < GeneratorGui.SIZE;
+        ClickType click = e.getClick();
+        if (inTop || click.isShiftClick() || click == ClickType.DOUBLE_CLICK) e.setCancelled(true);
+
+        Block b = gui.location().getBlock();
+        if (!manager.isGenerator(b)) { p.closeInventory(); return; }
+        GeneratorManager.State s = manager.read(b);
+
+        if (inTop) {
+            if (raw >= GeneratorGui.TANK_FIRST && raw <= GeneratorGui.TANK_LAST) {
+                int slot = raw - GeneratorGui.TANK_FIRST;
+                if (click.isShiftClick()) {
+                    manager.quickTake(p, s.id(), slot);
+                } else if (click == ClickType.LEFT || click == ClickType.RIGHT) {
+                    ItemStack cursor = p.getItemOnCursor().clone();
+                    if (!cursor.getType().isAir() && manager.fuelValue(cursor) <= 0) {
+                        p.sendActionBar(Component.text("Only amethyst shards, buds and clusters fit in the tank.", NamedTextColor.RED));
+                    } else {
+                        ItemStack result = manager.clickSlot(s.id(), slot, cursor, click == ClickType.RIGHT);
+                        p.setItemOnCursor(result);
+                        if (!cursor.getType().isAir() && cursor.equals(result)) {
+                            p.sendActionBar(Component.text("Nothing more fits: slot limit " + manager.maxPerSlot()
+                                    + ".", NamedTextColor.YELLOW));
+                        }
+                    }
+                }
+            } else if (raw == GeneratorGui.SLOT_POWER) {
+                if (!s.active() && !manager.hasFuel(s)) {
+                    p.sendMessage(Component.text("No fuel. Put amethyst in the tank first.", NamedTextColor.RED));
+                } else {
+                    manager.setActive(b, !s.active());
+                    p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 1f, 1f);
+                }
+            } else if (raw == GeneratorGui.SLOT_RADIUS) {
+                int delta = click.isLeftClick() ? 1 : click.isRightClick() ? -1 : 0;
+                int r = Math.max(manager.minRadius(), Math.min(manager.maxRadius(), s.radius() + delta));
+                if (r != s.radius()) manager.setRadius(b, r);
+            } else if (raw == GeneratorGui.SLOT_EDIT_CONT || raw == GeneratorGui.SLOT_EDIT_PULSE
+                    || raw == GeneratorGui.SLOT_EDIT_CONTROL) {
+                GeneratorManager.Mode mode = raw == GeneratorGui.SLOT_EDIT_PULSE ? GeneratorManager.Mode.PULSE
+                        : raw == GeneratorGui.SLOT_EDIT_CONTROL ? GeneratorManager.Mode.CONTROL
+                        : GeneratorManager.Mode.CONTINUOUS;
+                p.closeInventory();
+                manager.startEditing(p, b, mode);
+                String msg = switch (mode) {
+                    case PULSE -> "Pulse linking: left-click a crafter, dispenser, dropper, piston, door, trapdoor, lamp, "
+                            + "copper bulb, rail or lever inside the zone to link it, left-click it again to unlink. "
+                            + "Left-click the generator to finish.";
+                    case CONTROL -> "Control linking: left-click a pressure plate, button, lever or observer, then the contraptions "
+                            + "(already linked to this generator) it should switch. Click again to unlink. "
+                            + "Left-click the generator to finish.";
+                    case CONTINUOUS -> "Continuous linking: left-click a door, trapdoor, lamp, copper bulb, rail, piston or lever "
+                            + "inside the zone to link it, left-click it again to unlink. Left-click the generator to finish.";
+                };
+                p.sendMessage(Component.text(msg, NamedTextColor.YELLOW));
+                return;
+            }
+        } else if (click.isShiftClick() && e.getCurrentItem() != null) {
+            // shift-click fuel from the player's inventory into the tank
+            ItemStack current = e.getCurrentItem().clone();
+            int inserted = manager.insert(s.id(), current);
+            if (inserted > 0) {
+                current.setAmount(current.getAmount() - inserted);
+                e.setCurrentItem(current.getAmount() <= 0 ? null : current);
+                p.playSound(p.getLocation(), Sound.BLOCK_AMETHYST_BLOCK_CHIME, 1f, 1f);
+            }
+        }
+
+        gui.refresh(manager.read(b), manager);
+    }
+
+    @EventHandler
+    public void onDrag(InventoryDragEvent e) {
+        if (!(e.getView().getTopInventory().getHolder(false) instanceof GeneratorGui)) return;
+        for (int slot : e.getRawSlots()) {
+            if (slot < GeneratorGui.SIZE) { e.setCancelled(true); return; }
+        }
+    }
+
+    // ---------- keep the generator (and its hidden redstone blocks) from being moved or blown up ----------
+    private boolean protectedBlock(Block b) {
+        return manager.isGenerator(b) || manager.isManagedSpot(b);
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onPistonExtend(BlockPistonExtendEvent e) {
+        for (Block b : e.getBlocks()) {
+            if (protectedBlock(b)) { e.setCancelled(true); return; }
+        }
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onPistonRetract(BlockPistonRetractEvent e) {
+        for (Block b : e.getBlocks()) {
+            if (protectedBlock(b)) { e.setCancelled(true); return; }
+        }
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onEntityExplode(EntityExplodeEvent e) {
+        e.blockList().removeIf(this::protectedBlock);
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onBlockExplode(BlockExplodeEvent e) {
+        e.blockList().removeIf(this::protectedBlock);
+    }
+}
