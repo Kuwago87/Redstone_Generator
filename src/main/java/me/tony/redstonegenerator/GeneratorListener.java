@@ -4,9 +4,13 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.GameMode;
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.Sound;
+import org.bukkit.Location;
 import org.bukkit.Tag;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.Directional;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
@@ -39,6 +43,10 @@ public final class GeneratorListener implements Listener {
     // ---------- placing / breaking ----------
     @EventHandler(ignoreCancelled = true)
     public void onPlace(BlockPlaceEvent e) {
+        if (manager.isTransformerItem(e.getItemInHand())) {
+            manager.registerTransformer(e.getBlockPlaced());
+            return;
+        }
         if (!manager.isGeneratorItem(e.getItemInHand())) return;
         manager.register(e.getBlockPlaced(), e.getItemInHand());
     }
@@ -56,6 +64,14 @@ public final class GeneratorListener implements Listener {
             e.setCancelled(true);
             p.sendActionBar(Component.text("That redstone block powers a contraption. Unlink it or switch the generator off.",
                     NamedTextColor.RED));
+            return;
+        }
+        if (manager.isTransformer(b)) { // its generators just carry on alone
+            manager.unregisterTransformer(b);
+            if (p.getGameMode() != GameMode.CREATIVE) {
+                e.setDropItems(false);
+                b.getWorld().dropItemNaturally(b.getLocation().add(0.5, 0.5, 0.5), manager.createTransformerItem());
+            }
             return;
         }
         if (!manager.isGenerator(b)) return;
@@ -78,6 +94,17 @@ public final class GeneratorListener implements Listener {
         if (e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
 
         Block b = e.getClickedBlock();
+        if (b != null && manager.isTransformer(b)) {
+            if (p.isSneaking() && !p.getInventory().getItemInMainHand().getType().isAir()) return;
+            e.setCancelled(true);
+            if (e.getHand() != EquipmentSlot.HAND) return;
+            if (!p.hasPermission("redstonegenerator.use")) {
+                p.sendMessage(Component.text("You can't use this.", NamedTextColor.RED));
+                return;
+            }
+            p.openInventory(new TransformerGui(b.getLocation(), manager).getInventory());
+            return;
+        }
         if (b == null || !manager.isGenerator(b)) return;
 
         boolean holding = !p.getInventory().getItemInMainHand().getType().isAir();
@@ -106,6 +133,11 @@ public final class GeneratorListener implements Listener {
 
     /** Left-click in edit mode: link/unlink the clicked block, or finish if it's the generator. */
     private void handleLinkClick(PlayerInteractEvent e, Player p) {
+        Location tl = manager.transformerLinkSession(p);
+        if (tl != null) {
+            handleTransformerLinkClick(e, p, tl);
+            return;
+        }
         GeneratorManager.Edit edit = manager.editSession(p);
         if (edit == null) return;
         e.setCancelled(true); // never break the block you click while linking
@@ -180,6 +212,44 @@ public final class GeneratorListener implements Listener {
         p.sendActionBar(Component.text((linked ? "Linked" : "Unlinked") + " (" + count + " linked)",
                 linked ? NamedTextColor.GREEN : NamedTextColor.GOLD));
         p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 1f, linked ? 1.4f : 0.8f);
+    }
+
+    /** Linking a transformer: left-click generators to link/unlink them, the transformer to finish. */
+    private void handleTransformerLinkClick(PlayerInteractEvent e, Player p, Location tl) {
+        e.setCancelled(true);
+        if (e.getHand() != EquipmentSlot.HAND) return;
+        Block transformer = tl.getBlock();
+        if (!manager.isTransformer(transformer)) {
+            manager.stopEditing(p);
+            p.sendActionBar(Component.text("The transformer is gone, linking ended.", NamedTextColor.RED));
+            return;
+        }
+        Block clicked = e.getClickedBlock();
+        if (clicked == null) return;
+        if (clicked.equals(transformer)) {
+            manager.stopEditing(p);
+            p.sendActionBar(Component.text("Finished linking.", NamedTextColor.GREEN));
+            return;
+        }
+        if (!manager.isGenerator(clicked)) {
+            p.sendActionBar(Component.text("Left-click a Redstone Generator to link/unlink it, or the transformer to finish.",
+                    NamedTextColor.RED));
+            return;
+        }
+        GeneratorManager.TransformerLink r = manager.toggleTransformerLink(tl, clicked);
+        int count = manager.transformer(tl).members().size();
+        String msg = switch (r) {
+            case LINKED -> "Linked (" + count + "/" + GeneratorManager.TRANSFORMER_SLOTS + ").";
+            case UNLINKED -> "Unlinked (" + count + "/" + GeneratorManager.TRANSFORMER_SLOTS + ").";
+            case FULL -> "This transformer already has " + GeneratorManager.TRANSFORMER_SLOTS + " generators.";
+            case OTHER_TRANSFORMER -> "That generator is linked to another transformer. Unlink it there first.";
+            case OUT_OF_RANGE -> "Too far: generators must be within " + manager.transformerRange()
+                    + " blocks of the transformer.";
+        };
+        boolean good = r == GeneratorManager.TransformerLink.LINKED || r == GeneratorManager.TransformerLink.UNLINKED;
+        p.sendActionBar(Component.text(msg, r == GeneratorManager.TransformerLink.LINKED ? NamedTextColor.GREEN
+                : good ? NamedTextColor.GOLD : NamedTextColor.RED));
+        if (good) p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 1f, r == GeneratorManager.TransformerLink.LINKED ? 1.4f : 0.8f);
     }
 
     /**
@@ -291,6 +361,58 @@ public final class GeneratorListener implements Listener {
     // ---------- GUI clicks ----------
     // Every click on the GUI is cancelled and handled by hand, so the tank can never be bypassed or duplicated.
     @EventHandler
+    public void onTransformerClick(InventoryClickEvent e) {
+        if (!(e.getView().getTopInventory().getHolder(false) instanceof TransformerGui gui)) return;
+        if (!(e.getWhoClicked() instanceof Player p)) return;
+        int raw = e.getRawSlot();
+        ClickType click = e.getClick();
+        boolean inTop = raw >= 0 && raw < TransformerGui.SIZE;
+        if (inTop || click.isShiftClick() || click == ClickType.DOUBLE_CLICK) e.setCancelled(true);
+        if (!inTop) return;
+
+        Location tl = gui.location();
+        GeneratorManager.Transformer t = manager.transformer(tl);
+        if (t == null || !manager.isTransformer(tl.getBlock())) { p.closeInventory(); return; }
+
+        if (raw == TransformerGui.SLOT_LINK) {
+            p.closeInventory();
+            manager.startTransformerLinking(p, tl);
+            p.sendMessage(Component.text("Transformer linking: left-click Redstone Generators within "
+                    + manager.transformerRange() + " blocks to link them (up to " + GeneratorManager.TRANSFORMER_SLOTS
+                    + "), left-click one again to unlink. Left-click the transformer to finish.", NamedTextColor.YELLOW));
+            return;
+        }
+        if (raw == TransformerGui.SLOT_MODE) {
+            manager.setSequential(tl, !t.sequential());
+            p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 1f, 1f);
+        } else {
+            int id = gui.memberAt(manager, raw);
+            if (id < 0) return;
+            if (click.isShiftClick()) {
+                manager.unlinkFromTransformer(tl, id);
+                p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 1f, 0.8f);
+            } else {
+                Location gl = manager.locationOf(id);
+                World w = gl == null ? null : gl.getWorld();
+                if (w == null || !w.isChunkLoaded(gl.getBlockX() >> 4, gl.getBlockZ() >> 4)
+                        || !manager.isGenerator(gl.getBlock())) {
+                    p.sendActionBar(Component.text("That generator isn't loaded right now.", NamedTextColor.RED));
+                    return;
+                }
+                Block gb = gl.getBlock();
+                GeneratorManager.State s = manager.read(gb);
+                if (!s.active() && !manager.hasEnergy(gl, s)) {
+                    p.sendActionBar(Component.text("Generator #" + id + " has no fuel.", NamedTextColor.RED));
+                    return;
+                }
+                manager.setActive(gb, !s.active());
+                p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 1f, 1f);
+            }
+        }
+        gui.refresh(manager);
+    }
+
+    @EventHandler
     public void onClick(InventoryClickEvent e) {
         if (!(e.getView().getTopInventory().getHolder(false) instanceof GeneratorGui gui)) return;
         if (!(e.getWhoClicked() instanceof Player p)) return;
@@ -323,7 +445,7 @@ public final class GeneratorListener implements Listener {
                     }
                 }
             } else if (raw == GeneratorGui.SLOT_POWER) {
-                if (!s.active() && !manager.hasFuel(s)) {
+                if (!s.active() && !manager.hasEnergy(b.getLocation(), s)) {
                     p.sendMessage(Component.text("No fuel. Put amethyst in the tank first.", NamedTextColor.RED));
                 } else {
                     manager.setActive(b, !s.active());
@@ -369,28 +491,43 @@ public final class GeneratorListener implements Listener {
 
     @EventHandler
     public void onDrag(InventoryDragEvent e) {
-        if (!(e.getView().getTopInventory().getHolder(false) instanceof GeneratorGui)) return;
+        Object holder = e.getView().getTopInventory().getHolder(false);
+        if (!(holder instanceof GeneratorGui) && !(holder instanceof TransformerGui)) return;
         for (int slot : e.getRawSlots()) {
             if (slot < GeneratorGui.SIZE) { e.setCancelled(true); return; }
         }
     }
 
-    // ---------- keep the generator (and its hidden redstone blocks) from being moved or blown up ----------
+    // ---------- explosions can't break generators, transformers or the hidden redstone blocks ----------
     private boolean protectedBlock(Block b) {
-        return manager.isGenerator(b) || manager.isManagedSpot(b);
+        return manager.isGenerator(b) || manager.isTransformer(b) || manager.isManagedSpot(b);
     }
 
-    @EventHandler(ignoreCancelled = true)
+    // ---------- pistons move generators and transformers (data and all), never the hidden redstone blocks ----------
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPistonExtend(BlockPistonExtendEvent e) {
         for (Block b : e.getBlocks()) {
-            if (protectedBlock(b)) { e.setCancelled(true); return; }
+            if (manager.blocksPiston(b)) { e.setCancelled(true); return; }
         }
     }
 
-    @EventHandler(ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPistonRetract(BlockPistonRetractEvent e) {
         for (Block b : e.getBlocks()) {
-            if (protectedBlock(b)) { e.setCancelled(true); return; }
+            if (manager.blocksPiston(b)) { e.setCancelled(true); return; }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPistonExtendDone(BlockPistonExtendEvent e) {
+        if (e.getBlock().getBlockData() instanceof Directional d) manager.pistonMoved(e.getBlocks(), d.getFacing());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPistonRetractDone(BlockPistonRetractEvent e) {
+        if (e.getBlock().getBlockData() instanceof Directional d) {
+            BlockFace pull = d.getFacing().getOppositeFace();
+            manager.pistonMoved(e.getBlocks(), pull);
         }
     }
 

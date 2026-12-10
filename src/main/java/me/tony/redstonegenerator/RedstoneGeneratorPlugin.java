@@ -16,6 +16,7 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
     public void onEnable() {
         saveDefaultConfig();
         migrateEnergyConfig();
+        migrateTransformerConfig();
         manager = new GeneratorManager(this);
         manager.load();
         getServer().getPluginManager().registerEvents(new GeneratorListener(manager), this);
@@ -27,6 +28,20 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
 
     public GeneratorManager getManager() {
         return manager;
+    }
+
+    /** API for the CustomBlocks menu (looked up by name): the Redstone Generator and the Generator Transformer. */
+    public java.util.List<org.bukkit.inventory.ItemStack> customItems(Player viewer) {
+        if (manager == null) return java.util.List.of();
+        return java.util.List.of(manager.createItem(0, manager.defaultRadius()), manager.createTransformerItem());
+    }
+
+    /**
+     * API for Aethieus Core (looked up by name, no compile dependency): generators and transformers get the
+     * "generator" / "transformer" models from the Aethieus resource pack drawn over them.
+     */
+    public java.util.Map<org.bukkit.Location, String> blockSkins() {
+        return manager == null ? java.util.Map.of() : manager.blockSkins();
     }
 
     /**
@@ -116,6 +131,24 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
         reloadConfig();
     }
 
+    /** Adds the transformer settings to a config.yml written by an older version (keeps its comments). */
+    private void migrateTransformerConfig() {
+        if (getConfig().isSet("transformer")) return;
+        java.io.File f = new java.io.File(getDataFolder(), "config.yml");
+        if (!f.isFile()) return;
+        String nl = System.lineSeparator();
+        try (java.io.FileWriter w = new java.io.FileWriter(f, true)) {
+            w.write(nl + "# --- Added automatically by a RedstoneGenerator update ---" + nl);
+            w.write("transformer:" + nl);
+            w.write("  # how far (in blocks, a cube like a zone) a generator may be from its transformer" + nl);
+            w.write("  range: 16" + nl);
+        } catch (java.io.IOException ex) {
+            getLogger().log(java.util.logging.Level.WARNING, "Could not add the transformer settings to config.yml", ex);
+            return;
+        }
+        reloadConfig();
+    }
+
     @Override
     public void onDisable() {
         if (manager != null) manager.shutdown();
@@ -124,21 +157,25 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
         if (args.length >= 1 && args[0].equalsIgnoreCase("give")) {
-            Player target = args.length >= 2
-                    ? Bukkit.getPlayerExact(args[1])
+            // /rgen give [player]  or  /rgen give transformer [player]
+            boolean transformer = args.length >= 2 && args[1].equalsIgnoreCase("transformer");
+            int playerArg = transformer ? 2 : 1;
+            Player target = args.length > playerArg
+                    ? Bukkit.getPlayerExact(args[playerArg])
                     : (sender instanceof Player p ? p : null);
             if (target == null) {
                 sender.sendMessage(Component.text("Specify an online player.", NamedTextColor.RED));
                 return true;
             }
             target.getInventory()
-                    .addItem(manager.createItem(0, manager.defaultRadius()))
+                    .addItem(transformer ? manager.createTransformerItem() : manager.createItem(0, manager.defaultRadius()))
                     .values()
                     .forEach(left -> target.getWorld().dropItemNaturally(target.getLocation(), left));
-            sender.sendMessage(Component.text("Gave a Redstone Generator to " + target.getName(), NamedTextColor.GREEN));
+            sender.sendMessage(Component.text("Gave a " + (transformer ? "Generator Transformer" : "Redstone Generator")
+                    + " to " + target.getName(), NamedTextColor.GREEN));
             return true;
         }
-        sender.sendMessage(Component.text("Usage: /" + label + " give [player]", NamedTextColor.YELLOW));
+        sender.sendMessage(Component.text("Usage: /" + label + " give [transformer] [player]", NamedTextColor.YELLOW));
         return true;
     }
 }

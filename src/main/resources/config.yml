@@ -23,18 +23,24 @@ pulse:
   interval-seconds: 1
   # how long each pulse lasts, in ticks (20 ticks = 1 second, minimum 6)
   duration-ticks: 10
+transformer:
+  # how far (in blocks, a cube like a zone) a generator may be from its transformer
+  range: 16
 zone:
   default-radius: 8
   min-radius: 2
   max-radius: 50
 gui:
-  # grey glass panes in the unused slots (leave off when the skin draws the background)
+  # grey glass panes in the unused slots while the skin is showing (always on without it)
   filler: false
   skin:
-    # shows your resource pack skin on the generator window (needs the font file from the pack)
+    # shows the resource pack skin on the generator window - only while the Aethieus Core plugin sends
+    # players the Aethieus resource pack (without Aethieus Core the windows keep the plain look)
     enabled: true
     font: "redstonegenerator:gui"
     glyph: "\uE000"
+    # the transformer window's background (same font)
+    transformer-glyph: "\uE001"
     shift: "\uF808"
     # the generator's name ("Redstone Generator #N") drawn on top of the skin
     show-name: true

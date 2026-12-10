@@ -85,8 +85,12 @@ public final class GeneratorGui implements InventoryHolder {
         String[] energy = {
                 "Generator #" + s.id(),
                 "Energy: " + (s.fuel() + tankSeconds) + " (" + s.fuel() + " burning + " + tankSeconds + " in tank)",
-                s.active() ? String.format("Load: %.2f energy/s", m.load(s)) : "Load: off",
-                left >= 0 ? "Time left at this load: " + time(left) : "Time left: - (switched off)",
+                s.active() ? String.format("Load: %.2f energy/s", m.demand(s)) : "Load: off",
+                s.active() && Math.abs(m.load(s) - m.demand(s)) > 0.001
+                        ? String.format("Burning: %.2f energy/s (shared on its transformer)", m.load(s))
+                        : m.transformerOf(s.id()) != null ? "Linked to a transformer" : "No transformer",
+                left >= 0 ? "Time left at this load: " + time(left)
+                        : s.active() ? "Time left: - (its transformer carries it)" : "Time left: - (switched off)",
                 "Idle " + num(m.idleLoad()) + "/s, +" + num(m.linkLoad()) + "/s per powered link",
                 "Up to " + m.maxPerSlot() + " items per slot",
                 "Shard " + m.fuelValue(new ItemStack(Material.AMETHYST_SHARD)) + ", small bud "

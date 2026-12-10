@@ -122,10 +122,37 @@ public final class GeneratorManager {
 
     private static final Material BLOCK = Material.NETHERITE_BLOCK;
 
+    /**
+     * A transformer (gilded blackstone): up to 5 generators, by id in link order, that share their load.
+     * sequential = false: everyone pays a share by how much energy they have left (balanced).
+     * sequential = true: the first one with fuel pays for all, the next takes over when it runs dry.
+     */
+    public record Transformer(int id, boolean sequential, List<Integer> members) {
+        public Transformer {
+            members = List.copyOf(members);
+        }
+        public Transformer withSequential(boolean v) { return new Transformer(id, v, members); }
+        public Transformer withMembers(List<Integer> v) { return new Transformer(id, sequential, v); }
+    }
+
+    /** What happened when a generator was clicked while linking a transformer. */
+    public enum TransformerLink { LINKED, UNLINKED, FULL, OTHER_TRANSFORMER, OUT_OF_RANGE }
+
+    public static final int TRANSFORMER_SLOTS = 5;
+    private static final Material TRANSFORMER_BLOCK = Material.GILDED_BLACKSTONE;
+
     private final RedstoneGeneratorPlugin plugin;
     private final NamespacedKey keyGen;
     private final NamespacedKey keyFuel;
     private final NamespacedKey keyRadius;
+    private final NamespacedKey keyTransformer;
+    // transformers by block (saved to generators.yml)
+    private final Map<Location, Transformer> transformers = new HashMap<>();
+    // players linking generators to a transformer: player -> transformer
+    private final Map<UUID, Location> transformerLinking = new HashMap<>();
+    // generators / transformers a piston is moving right now -> until when (ms): not "vanished" while in motion
+    private final Map<Location, Long> moving = new HashMap<>();
+    private int nextTransformerId = 1;
     // A netherite block has no tile entity, so all generator data lives here (saved to generators.yml)
     private final Map<Location, State> generators = new HashMap<>();
     // block kinds other plugins registered as linkable contraptions
@@ -163,6 +190,8 @@ public final class GeneratorManager {
     private final List<LoadSource> loadSources = new ArrayList<>();
     /** Energy per second each generator drew on the last tick (by id) - for the menu and other plugins. */
     private final Map<Integer, Double> lastLoad = new HashMap<>();
+    /** Energy per second each generator's own devices needed on the last tick (by id) - may be paid by others. */
+    private final Map<Integer, Double> lastDemand = new HashMap<>();
     /** Fractions of an energy unit not burnt yet (a 0.1/s load burns 1 unit every 10 seconds). */
     private final Map<Integer, Double> drainCarry = new HashMap<>();
     private int saveCounter;
@@ -175,6 +204,7 @@ public final class GeneratorManager {
         this.keyGen = new NamespacedKey(plugin, "generator");
         this.keyFuel = new NamespacedKey(plugin, "fuel");
         this.keyRadius = new NamespacedKey(plugin, "radius");
+        this.keyTransformer = new NamespacedKey(plugin, "transformer");
         this.file = new File(plugin.getDataFolder(), "generators.yml");
         this.tanksFile = new File(plugin.getDataFolder(), "tanks.yml");
     }
@@ -189,9 +219,12 @@ public final class GeneratorManager {
     public double linkLoad() { return Math.max(0.0, plugin.getConfig().getDouble("energy.per-link", 0.1)); }
     public int maxPerSlot() { return Math.max(1, Math.min(64, plugin.getConfig().getInt("tank.max-per-slot", 64))); }
     // resource pack skin for the generator window (a glyph in a custom font, shown as the window title)
-    public boolean skinEnabled() { return plugin.getConfig().getBoolean("gui.skin.enabled", true); }
+    /** On when gui.skin.enabled is true and Aethieus Core sends players the resource pack. */
+    public boolean skinEnabled() { return plugin.getConfig().getBoolean("gui.skin.enabled", true) && AethieusCore.packActive(); }
     public String skinFont() { return plugin.getConfig().getString("gui.skin.font", "redstonegenerator:gui"); }
     public String skinGlyph() { return plugin.getConfig().getString("gui.skin.glyph", "\uE000"); }
+    /** The transformer window's background glyph (same font as the generator's). */
+    public String transformerGlyph() { return plugin.getConfig().getString("gui.skin.transformer-glyph", "\uE001"); }
     /** Item model for the energy info slot - a blank model from the pack so only the tooltip shows ("" = amethyst icon). */
     public String infoModel() { return plugin.getConfig().getString("gui.skin.info-model", "redstonegenerator:blank"); }
     public boolean skinShowName() { return plugin.getConfig().getBoolean("gui.skin.show-name", true); }
@@ -217,8 +250,10 @@ public final class GeneratorManager {
     }
 
     /** Grey panes in the unused slots. Off by default when a skin draws the window background. */
-    public boolean fillerEnabled() { return plugin.getConfig().getBoolean("gui.filler", !skinEnabled()); }
+    public boolean fillerEnabled() { return !skinEnabled() || plugin.getConfig().getBoolean("gui.filler", false); }
     public String skinShift() { return plugin.getConfig().getString("gui.skin.shift", "\uF808"); }
+    /** How far (cube, like a zone) a generator may be from its transformer. */
+    public int transformerRange() { return Math.max(1, plugin.getConfig().getInt("transformer.range", 16)); }
     public int pulseInterval() { return Math.max(1, plugin.getConfig().getInt("pulse.interval-seconds", 1)); }
     /** How long a pulse lasts, in ticks (crafters need at least 6). */
     public int pulseDuration() { return Math.max(6, plugin.getConfig().getInt("pulse.duration-ticks", 10)); }
@@ -277,6 +312,7 @@ public final class GeneratorManager {
         World w = block.getWorld();
         for (BlockPos pos : s.links()) releaseTarget(w, pos);
         dropTank(block.getLocation(), s.id());
+        leaveTransformer(s.id());
         save();
     }
 
@@ -497,6 +533,351 @@ public final class GeneratorManager {
         }
     }
 
+    // ---------- transformers ----------
+    public ItemStack createTransformerItem() {
+        ItemStack item = new ItemStack(TRANSFORMER_BLOCK);
+        ItemMeta meta = item.getItemMeta();
+        meta.displayName(text("Generator Transformer", NamedTextColor.GOLD));
+        meta.lore(List.of(
+                text("Links up to " + TRANSFORMER_SLOTS + " Redstone Generators", NamedTextColor.GRAY),
+                text("so they share their load.", NamedTextColor.GRAY),
+                text("Right-click to open its panel", NamedTextColor.GRAY)));
+        meta.getPersistentDataContainer().set(keyTransformer, PersistentDataType.BYTE, (byte) 1);
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    public boolean isTransformerItem(ItemStack item) {
+        return item != null && item.getType() == TRANSFORMER_BLOCK && item.hasItemMeta()
+                && item.getItemMeta().getPersistentDataContainer().has(keyTransformer, PersistentDataType.BYTE);
+    }
+
+    public boolean isTransformer(Block block) {
+        return block.getType() == TRANSFORMER_BLOCK && transformers.containsKey(block.getLocation());
+    }
+
+    public Transformer transformer(Location loc) {
+        return transformers.get(loc);
+    }
+
+    public void registerTransformer(Block block) {
+        transformers.put(block.getLocation(), new Transformer(nextTransformerId++, false, List.of()));
+        save();
+    }
+
+    /** Removes the transformer; its generators just carry on alone. */
+    public void unregisterTransformer(Block block) {
+        if (transformers.remove(block.getLocation()) == null) return;
+        transformerLinking.values().removeIf(l -> l.equals(block.getLocation()));
+        save();
+    }
+
+    /** Where the generator with this id is (null if it no longer exists). */
+    public Location locationOf(int id) {
+        for (Map.Entry<Location, State> e : generators.entrySet()) {
+            if (e.getValue().id() == id) return e.getKey();
+        }
+        return null;
+    }
+
+    public State stateAt(Location loc) {
+        return generators.get(loc);
+    }
+
+    /** The transformer this generator is linked to (null if none). */
+    public Location transformerOf(int genId) {
+        for (Map.Entry<Location, Transformer> e : transformers.entrySet()) {
+            if (e.getValue().members().contains(genId)) return e.getKey();
+        }
+        return null;
+    }
+
+    public boolean inTransformerRange(Location transformer, Location gen) {
+        int r = transformerRange();
+        return transformer.getWorld() != null && transformer.getWorld().equals(gen.getWorld())
+                && Math.abs(transformer.getBlockX() - gen.getBlockX()) <= r
+                && Math.abs(transformer.getBlockY() - gen.getBlockY()) <= r
+                && Math.abs(transformer.getBlockZ() - gen.getBlockZ()) <= r;
+    }
+
+    private void leaveTransformer(int genId) {
+        for (Map.Entry<Location, Transformer> e : transformers.entrySet()) {
+            Transformer t = e.getValue();
+            if (!t.members().contains(genId)) continue;
+            List<Integer> m = new ArrayList<>(t.members());
+            m.remove(Integer.valueOf(genId));
+            e.setValue(t.withMembers(m));
+            dirty = true;
+        }
+    }
+
+    /** Links the generator to the transformer, or unlinks it if it already was. */
+    public TransformerLink toggleTransformerLink(Location transformer, Block gen) {
+        Transformer t = transformers.get(transformer);
+        State s = generators.get(gen.getLocation());
+        if (t == null || s == null) return TransformerLink.OUT_OF_RANGE;
+        List<Integer> m = new ArrayList<>(t.members());
+        if (m.remove(Integer.valueOf(s.id()))) {
+            transformers.put(transformer, t.withMembers(m));
+            save();
+            return TransformerLink.UNLINKED;
+        }
+        Location other = transformerOf(s.id());
+        if (other != null) return TransformerLink.OTHER_TRANSFORMER;
+        if (!inTransformerRange(transformer, gen.getLocation())) return TransformerLink.OUT_OF_RANGE;
+        if (m.size() >= TRANSFORMER_SLOTS) return TransformerLink.FULL;
+        m.add(s.id());
+        transformers.put(transformer, t.withMembers(m));
+        save();
+        return TransformerLink.LINKED;
+    }
+
+    public void unlinkFromTransformer(Location transformer, int genId) {
+        Transformer t = transformers.get(transformer);
+        if (t == null) return;
+        List<Integer> m = new ArrayList<>(t.members());
+        if (m.remove(Integer.valueOf(genId))) {
+            transformers.put(transformer, t.withMembers(m));
+            save();
+        }
+    }
+
+    public void setSequential(Location transformer, boolean sequential) {
+        Transformer t = transformers.get(transformer);
+        if (t == null) return;
+        transformers.put(transformer, t.withSequential(sequential));
+        save();
+    }
+
+    /** True if this member counts for its transformer right now: exists, chunk loaded, in range. */
+    private boolean connected(Location transformer, Location gen) {
+        World w = gen.getWorld();
+        return w != null && w.isChunkLoaded(gen.getBlockX() >> 4, gen.getBlockZ() >> 4)
+                && inTransformerRange(transformer, gen);
+    }
+
+    /** Whether this generator is linked, loaded and in range of its transformer (for the menus). */
+    public boolean isConnected(Location transformer, Location gen) {
+        return connected(transformer, gen);
+    }
+
+    /**
+     * Generators that can supply this one's network right now: switched on, with fuel, loaded and in range
+     * of their transformer, in link order. Just this one (if it has fuel) when it has no transformer.
+     */
+    private List<Location> suppliers(Location gen) {
+        List<Location> out = new ArrayList<>();
+        State self = generators.get(gen);
+        if (self == null) return out;
+        Location tl = transformerOf(self.id());
+        if (tl == null || !connected(tl, gen)) {
+            if (hasFuel(self)) out.add(gen);
+            return out;
+        }
+        for (int id : transformers.get(tl).members()) {
+            Location l = locationOf(id);
+            if (l == null || !connected(tl, l)) continue;
+            State st = generators.get(l);
+            if (st.active() && hasFuel(st)) out.add(l);
+        }
+        return out;
+    }
+
+    /** True if this generator is connected to a transformer in one-at-a-time mode. */
+    private boolean sequentialMember(Location gen) {
+        State s = generators.get(gen);
+        Location tl = s == null ? null : transformerOf(s.id());
+        return tl != null && transformers.get(tl).sequential() && connected(tl, gen);
+    }
+
+    /** Has fuel itself, or is carried by a running generator on its transformer. */
+    public boolean hasEnergy(Location gen, State s) {
+        return hasFuel(s) || !suppliers(gen).isEmpty();
+    }
+
+    /** Energy this generator can draw on: its own, or its whole network's. */
+    private int reachableEnergy(Location gen, State s) {
+        List<Location> sup = suppliers(gen);
+        if (sup.isEmpty()) return s.fuel() + tankSeconds(s.id());
+        int total = 0;
+        for (Location l : sup) {
+            State st = generators.get(l);
+            total += st.fuel() + tankSeconds(st.id());
+        }
+        return Math.max(total, s.fuel() + tankSeconds(s.id()));
+    }
+
+    /** The generator paying for its transformer right now in one-at-a-time mode (null if none). */
+    public Location currentSupplier(Location transformer) {
+        Transformer t = transformers.get(transformer);
+        if (t == null) return null;
+        for (int id : t.members()) {
+            Location l = locationOf(id);
+            if (l == null || !connected(transformer, l)) continue;
+            State st = generators.get(l);
+            if (st.active() && hasFuel(st)) return l;
+        }
+        return null;
+    }
+
+    /**
+     * Splits the load of every transformer's running generators between the ones that have fuel: by
+     * energy left (balanced) or all on the first one (one at a time). Generators without a transformer
+     * pay their own load.
+     */
+    private Map<Location, Double> shareLoads(Map<Location, Double> demand) {
+        Map<Location, Double> pay = new HashMap<>(demand);
+        for (Map.Entry<Location, Transformer> te : transformers.entrySet()) {
+            Location tl = te.getKey();
+            Transformer t = te.getValue();
+            List<Location> running = new ArrayList<>();
+            for (int id : t.members()) {
+                Location l = locationOf(id);
+                if (l != null && demand.containsKey(l) && connected(tl, l)) running.add(l);
+            }
+            if (running.size() < 2) continue;
+            double total = 0;
+            List<Location> fueled = new ArrayList<>();
+            for (Location l : running) {
+                total += demand.get(l);
+                pay.put(l, 0.0);
+                if (hasFuel(generators.get(l))) fueled.add(l);
+            }
+            if (fueled.isEmpty()) continue; // all dry: they switch off
+            if (t.sequential()) {
+                pay.put(fueled.get(0), total);
+                continue;
+            }
+            double energySum = 0;
+            for (Location l : fueled) {
+                State st = generators.get(l);
+                energySum += st.fuel() + tankSeconds(st.id());
+            }
+            for (Location l : fueled) {
+                State st = generators.get(l);
+                double share = energySum <= 0 ? 1.0 / fueled.size() : (st.fuel() + tankSeconds(st.id())) / energySum;
+                pay.put(l, total * share);
+            }
+        }
+        return pay;
+    }
+
+    /** Transformers whose block is gone (in a loaded chunk, not being moved) are forgotten. */
+    private void dropVanishedTransformers() {
+        for (Iterator<Map.Entry<Location, Transformer>> it = transformers.entrySet().iterator(); it.hasNext(); ) {
+            Location l = it.next().getKey();
+            World w = l.getWorld();
+            if (w == null || !w.isChunkLoaded(l.getBlockX() >> 4, l.getBlockZ() >> 4) || moving.containsKey(l)) continue;
+            if (l.getBlock().getType() != TRANSFORMER_BLOCK) {
+                it.remove();
+                dirty = true;
+            }
+        }
+    }
+
+    /** Energy per second this generator's own devices need (it may be paid by its transformer). */
+    public double demand(State s) {
+        return lastDemand.getOrDefault(s.id(), 0.0);
+    }
+
+    /** Amethyst items waiting in the tank. */
+    public int tankItems(int id) {
+        ItemStack[] t = tanks.get(id);
+        if (t == null) return 0;
+        int n = 0;
+        for (ItemStack st : t) {
+            if (st != null && fuelValue(st) > 0) n += st.getAmount();
+        }
+        return n;
+    }
+
+    // ---------- transformer linking ----------
+    public void startTransformerLinking(Player p, Location transformer) {
+        editing.remove(p.getUniqueId());
+        removeLabels(p.getUniqueId());
+        transformerLinking.put(p.getUniqueId(), transformer);
+    }
+
+    public Location transformerLinkSession(Player p) {
+        return transformerLinking.get(p.getUniqueId());
+    }
+
+    private void transformerLinkFeedback() {
+        for (Iterator<Map.Entry<UUID, Location>> it = transformerLinking.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<UUID, Location> en = it.next();
+            Player p = Bukkit.getPlayer(en.getKey());
+            Location tl = en.getValue();
+            World w = tl.getWorld();
+            if (p == null || !p.isOnline() || w == null) { it.remove(); continue; }
+            if (!w.isChunkLoaded(tl.getBlockX() >> 4, tl.getBlockZ() >> 4) || moving.containsKey(tl)) continue;
+            Transformer t = transformers.get(tl);
+            if (t == null || !isTransformer(tl.getBlock())) {
+                it.remove();
+                p.sendActionBar(Component.text("The transformer is gone, linking ended.", NamedTextColor.RED));
+                continue;
+            }
+            p.sendActionBar(Component.text("Linking Transformer #" + t.id() + " (" + t.members().size() + "/"
+                    + TRANSFORMER_SLOTS + "): left-click a generator within " + transformerRange()
+                    + " blocks to link/unlink. Left-click the transformer to finish.", NamedTextColor.YELLOW));
+            p.spawnParticle(Particle.WAX_ON, tl.getX() + 0.5, tl.getY() + 1.2, tl.getZ() + 0.5, 4, 0.25, 0.1, 0.25, 0.0);
+            for (int id : t.members()) {
+                Location l = locationOf(id);
+                if (l == null || !tl.getWorld().equals(l.getWorld())) continue;
+                p.spawnParticle(Particle.HAPPY_VILLAGER, l.getX() + 0.5, l.getY() + 1.2, l.getZ() + 0.5, 3, 0.2, 0.2, 0.2, 0.0);
+            }
+        }
+    }
+
+    // ---------- pistons ----------
+    /** Generators and transformers can be pushed and pulled; the hidden redstone blocks can't. */
+    public boolean blocksPiston(Block b) {
+        return isManagedSpot(b);
+    }
+
+    /**
+     * A piston is moving these blocks one step in dir: generators and transformers keep all their data
+     * at their new spot (zone, tank, links, transformer). Links that end up outside the zone are dropped,
+     * as when the radius shrinks; generators that end up too far from their transformer stop sharing
+     * until they're back in range.
+     */
+    public void pistonMoved(List<Block> blocks, BlockFace dir) {
+        Map<Location, State> gens = new HashMap<>();
+        Map<Location, Transformer> trs = new HashMap<>();
+        Map<Location, Location> moves = new HashMap<>();
+        for (Block b : blocks) {
+            Location from = b.getLocation();
+            Location to = from.clone().add(dir.getModX(), dir.getModY(), dir.getModZ());
+            State s = b.getType() == BLOCK ? generators.remove(from) : null;
+            if (s != null) { gens.put(to, s); moves.put(from, to); }
+            Transformer t = b.getType() == TRANSFORMER_BLOCK ? transformers.remove(from) : null;
+            if (t != null) { trs.put(to, t); moves.put(from, to); }
+        }
+        if (moves.isEmpty()) return;
+        generators.putAll(gens);
+        transformers.putAll(trs);
+        long until = System.currentTimeMillis() + 1500;
+        for (Location to : moves.values()) moving.put(to, until);
+
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            Object holder = p.getOpenInventory().getTopInventory().getHolder(false);
+            if ((holder instanceof GeneratorGui g && moves.containsKey(g.location()))
+                    || (holder instanceof TransformerGui t && moves.containsKey(t.location()))) {
+                p.closeInventory();
+            }
+            Edit e = editing.get(p.getUniqueId());
+            if (e != null && moves.containsKey(e.gen())) {
+                stopEditing(p);
+                p.sendActionBar(Component.text("The generator was moved, edit mode ended.", NamedTextColor.GOLD));
+            }
+            Location tl = transformerLinking.get(p.getUniqueId());
+            if (tl != null && moves.containsKey(tl)) transformerLinking.put(p.getUniqueId(), moves.get(tl));
+        }
+        for (Map.Entry<Location, State> e : gens.entrySet()) {
+            setRadius(e.getKey().getBlock(), e.getValue().radius()); // drops links now outside the zone
+        }
+        dirty = true;
+    }
+
     // ---------- energy load ----------
     /**
      * Lets another plugin add its own power draw (Energy Force Field: raised fields). The supplier is called
@@ -525,7 +906,7 @@ public final class GeneratorManager {
 
     private boolean running(Location loc, State s) {
         World w = loc.getWorld();
-        return w != null && s.active() && hasFuel(s) && w.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4);
+        return w != null && s.active() && w.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4) && hasEnergy(loc, s);
     }
 
     private static boolean covers(Location loc, int r, int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
@@ -607,7 +988,7 @@ public final class GeneratorManager {
                     }
                 }
             }
-            int energy = s.fuel() + tankSeconds(s.id());
+            int energy = reachableEnergy(loc, s);
             if (best == null || (wired && !bestWired) || (wired == bestWired && energy > bestEnergy)) {
                 best = loc;
                 bestWired = wired;
@@ -623,8 +1004,7 @@ public final class GeneratorManager {
         if (world == null) return -1;
         Location loc = payer(world, minX, minY, minZ, maxX, maxY, maxZ, linkMatch);
         if (loc == null) return -1;
-        State s = generators.get(loc);
-        return s.fuel() + tankSeconds(s.id());
+        return reachableEnergy(loc, generators.get(loc));
     }
 
     /**
@@ -636,21 +1016,45 @@ public final class GeneratorManager {
         if (world == null) return false;
         Location loc = payer(world, minX, minY, minZ, maxX, maxY, maxZ, linkMatch);
         if (loc == null) return false;
-        State s = generators.get(loc);
         if (amount <= 0) return true;
-        if (s.fuel() + tankSeconds(s.id()) < amount) return false;
+        // the payer first, then the other generators on its transformer - in one-at-a-time mode the
+        // generator whose turn it is goes first, so the waiting ones keep their crystals
+        List<Location> from = new ArrayList<>();
+        if (!sequentialMember(loc)) from.add(loc);
+        for (Location other : suppliers(loc)) {
+            if (!from.contains(other)) from.add(other);
+        }
+        if (!from.contains(loc)) from.add(loc);
+        int total = 0;
+        for (Location l : from) {
+            State st = generators.get(l);
+            total += st.fuel() + tankSeconds(st.id());
+        }
+        if (total < amount) return false;
+        int need = amount;
+        for (Location l : from) {
+            if (need <= 0) break;
+            need -= takeEnergy(l, need);
+        }
+        dirty = true;
+        return true;
+    }
+
+    /** Burns up to this much energy from one generator (its burning item, then its tank). Returns how much. */
+    private int takeEnergy(Location loc, int amount) {
+        State s = generators.get(loc);
+        if (s == null) return 0;
         int need = amount;
         int buffer = s.fuel();
         while (need > 0) {
             if (buffer <= 0) buffer = consumeOne(s.id());
-            if (buffer <= 0) break; // can't happen after the check above
+            if (buffer <= 0) break;
             int take = Math.min(need, buffer);
             buffer -= take;
             need -= take;
         }
         generators.put(loc, s.withFuel(buffer));
-        dirty = true;
-        return true;
+        return amount - need;
     }
 
     // ---------- external contraptions (other plugins) ----------
@@ -754,6 +1158,14 @@ public final class GeneratorManager {
                 && Math.abs(p.z() - gen.getZ()) <= radius;
     }
 
+    /** Every generator and transformer block and its skin id, for Aethieus Core's block skins. */
+    public Map<Location, String> blockSkins() {
+        Map<Location, String> out = new HashMap<>();
+        for (Location l : generators.keySet()) out.put(l.clone(), "generator");
+        for (Location l : transformers.keySet()) out.put(l.clone(), "transformer");
+        return out;
+    }
+
     /**
      * Public hook for other plugins (used by Energy Force Field): true if at least one generator that is
      * running (switched on, with fuel left, in a loaded chunk) has a zone that overlaps the given box.
@@ -763,8 +1175,7 @@ public final class GeneratorManager {
         for (Map.Entry<Location, State> e : generators.entrySet()) {
             Location loc = e.getKey();
             State s = e.getValue();
-            if (!s.active() || !hasFuel(s) || !world.equals(loc.getWorld())) continue;
-            if (!world.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) continue;
+            if (!world.equals(loc.getWorld()) || !running(loc, s)) continue;
             int r = s.radius();
             if (loc.getBlockX() + r >= minX && loc.getBlockX() - r <= maxX
                     && loc.getBlockY() + r >= minY && loc.getBlockY() - r <= maxY
@@ -1012,7 +1423,7 @@ public final class GeneratorManager {
             State s = en.getValue();
             if (!s.links().contains(pos)) continue;
             found = true;
-            if (on && (!s.active() || !hasFuel(s))) { // no power to switch it on with
+            if (on && (!s.active() || !hasEnergy(en.getKey(), s))) { // no power to switch it on with
                 ok = false;
                 continue;
             }
@@ -1201,7 +1612,7 @@ public final class GeneratorManager {
             boolean wantOn = lever.getBlockData() instanceof Powerable pw && pw.isPowered();
             State s = read(gen);
             if (wantOn == s.active()) return;
-            if (wantOn && !hasFuel(s)) {
+            if (wantOn && !hasEnergy(gen.getLocation(), s)) {
                 setLeverPowered(lever, false);
                 p.sendActionBar(Component.text("No fuel. Put amethyst in the tank first.", NamedTextColor.RED));
                 return;
@@ -1212,6 +1623,7 @@ public final class GeneratorManager {
 
     // ---------- edit mode ----------
     public void startEditing(Player p, Block gen, Mode mode) {
+        transformerLinking.remove(p.getUniqueId());
         editing.put(p.getUniqueId(), new Edit(gen.getLocation(), mode));
         pruneStale(gen);
         refreshLabels(p, gen);
@@ -1219,12 +1631,15 @@ public final class GeneratorManager {
 
     public void stopEditing(Player p) {
         editing.remove(p.getUniqueId());
+        transformerLinking.remove(p.getUniqueId());
         removeLabels(p.getUniqueId());
     }
 
     public Edit editSession(Player p) { return editing.get(p.getUniqueId()); }
 
-    public boolean isEditing(Player p) { return editing.containsKey(p.getUniqueId()); }
+    public boolean isEditing(Player p) {
+        return editing.containsKey(p.getUniqueId()) || transformerLinking.containsKey(p.getUniqueId());
+    }
 
     /** The blocks that get a label / sparkles in the current edit mode. */
     private Set<BlockPos> shownSet(World w, State s, Edit e) {
@@ -1539,8 +1954,11 @@ public final class GeneratorManager {
         boolean pulseNow = ++pulseCounter >= pulseInterval();
         if (pulseNow) pulseCounter = 0;
 
-        // 1) burn fuel by load, keep continuous links powered, pulse pulse links
+        // 1) work out every running generator's load (idle + powered links + what other plugins charge to it)
+        long nowMs = System.currentTimeMillis();
+        moving.values().removeIf(t -> t < nowMs);
         Map<Location, Double> external = externalLoads();
+        Map<Location, Double> demand = new HashMap<>();
         for (Iterator<Map.Entry<Location, State>> it = generators.entrySet().iterator(); it.hasNext(); ) {
             Map.Entry<Location, State> entry = it.next();
             Location loc = entry.getKey();
@@ -1548,11 +1966,13 @@ public final class GeneratorManager {
             World w = loc.getWorld();
             if (w == null) { it.remove(); dirty = true; continue; }
             if (!w.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) continue;
+            if (moving.containsKey(loc)) continue; // a piston is moving it right now
             if (loc.getBlock().getType() != BLOCK) { // the block vanished some other way
                 it.remove();
                 dirty = true;
                 for (BlockPos pos : s.links()) releaseTarget(w, pos);
                 dropTank(loc, s.id());
+                leaveTransformer(s.id());
                 continue;
             }
             // after a server start: put every linked block in the state it should have (closed doors for off
@@ -1563,16 +1983,29 @@ public final class GeneratorManager {
                 applyTarget(w, s, pos, false);
                 synced.add(tl);
             }
-
             if (!s.active()) {
                 lastLoad.remove(s.id());
+                lastDemand.remove(s.id());
                 continue;
             }
+            demand.put(loc, ownLoad(w, s) + external.getOrDefault(loc, 0.0));
+        }
+        dropVanishedTransformers();
 
-            // energy used this second: idle + powered links + whatever other plugins charged to this generator
-            double load = ownLoad(w, s) + external.getOrDefault(loc, 0.0);
-            lastLoad.put(s.id(), load);
-            double carry = drainCarry.getOrDefault(s.id(), 0.0) + load;
+        // 2) who pays: itself, or its transformer's generators (balanced or one at a time)
+        Map<Location, Double> charge = shareLoads(demand);
+
+        // 3) burn fuel, keep continuous links powered, pulse pulse links
+        for (Map.Entry<Location, State> entry : generators.entrySet()) {
+            Location loc = entry.getKey();
+            Double need0 = demand.get(loc);
+            if (need0 == null) continue;
+            State s = entry.getValue();
+            World w = loc.getWorld();
+            double pay = charge.getOrDefault(loc, 0.0);
+            lastDemand.put(s.id(), need0);
+            lastLoad.put(s.id(), pay);
+            double carry = drainCarry.getOrDefault(s.id(), 0.0) + pay;
             int need = (int) Math.floor(carry);
             drainCarry.put(s.id(), carry - need);
             int buffer = s.fuel();
@@ -1584,19 +2017,19 @@ public final class GeneratorManager {
                 buffer -= take;
                 need -= take;
             }
-            if (empty) { // tank empty: switch everything off
-                State off = s.withFuel(0).withActive(false);
+            State ns = s.withFuel(Math.max(0, buffer));
+            entry.setValue(ns);
+            dirty = true;
+            if (!hasEnergy(loc, ns)) { // its tank is empty and no transformer carries it: switch everything off
+                State off = ns.withFuel(0).withActive(false);
                 entry.setValue(off);
-                dirty = true;
                 lastLoad.remove(s.id());
+                lastDemand.remove(s.id());
                 drainCarry.remove(s.id());
                 applyLinks(w, off, false);
                 syncLevers(loc.getBlock(), false);
                 continue;
             }
-            State ns = s.withFuel(buffer);
-            entry.setValue(ns);
-            dirty = true;
             applyLinks(w, ns, true);
             if (pulseNow) pulse(w, ns);
             w.spawnParticle(Particle.END_ROD, loc.clone().add(0.5, 1.3, 0.5), 1, 0.2, 0.1, 0.2, 0.0);
@@ -1610,8 +2043,14 @@ public final class GeneratorManager {
                 if (w == null || !w.isChunkLoaded(gl.getBlockX() >> 4, gl.getBlockZ() >> 4)) continue;
                 Block gb = gl.getBlock();
                 if (isGenerator(gb)) gui.refresh(read(gb), this);
+            } else if (p.getOpenInventory().getTopInventory().getHolder(false) instanceof TransformerGui tgui) {
+                Location tl = tgui.location();
+                World w = tl.getWorld();
+                if (w == null || !w.isChunkLoaded(tl.getBlockX() >> 4, tl.getBlockZ() >> 4)) continue;
+                if (isTransformer(tl.getBlock())) tgui.refresh(this);
             }
         }
+        transformerLinkFeedback();
 
         // 3) edit mode feedback
         for (Iterator<Map.Entry<UUID, Edit>> it = editing.entrySet().iterator(); it.hasNext(); ) {
@@ -1691,6 +2130,24 @@ public final class GeneratorManager {
                     Location sp = new Location(w, Integer.parseInt(p[4]), Integer.parseInt(p[5]), Integer.parseInt(p[6]));
                     contSpots.put(t, sp);
                     spots.add(sp);
+                } catch (RuntimeException ignored) { }
+            }
+            // transformers: world,x,y,z,id,sequential,member;member
+            nextTransformerId = Math.max(1, yaml.getInt("next-transformer-id", 1));
+            for (String entry : yaml.getStringList("transformers")) {
+                String[] p = entry.split(",", -1);
+                if (p.length != 7) continue;
+                World w = Bukkit.getWorld(p[0]);
+                if (w == null) continue;
+                try {
+                    Location l = new Location(w, Integer.parseInt(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3]));
+                    int id = Integer.parseInt(p[4]);
+                    List<Integer> members = new ArrayList<>();
+                    if (!p[6].isEmpty()) {
+                        for (String m : p[6].split(";")) members.add(Integer.parseInt(m));
+                    }
+                    transformers.put(l, new Transformer(id, Boolean.parseBoolean(p[5]), members));
+                    nextTransformerId = Math.max(nextTransformerId, id + 1);
                 } catch (RuntimeException ignored) { }
             }
             // temporary pulse blocks that were still there when the server stopped: remove them
@@ -1789,6 +2246,17 @@ public final class GeneratorManager {
         yaml.set("generators", out);
         yaml.set("power-spots", spotList);
         yaml.set("pulse-blocks", pulseList);
+        List<String> trList = new ArrayList<>();
+        for (Map.Entry<Location, Transformer> en : transformers.entrySet()) {
+            Location l = en.getKey();
+            Transformer t = en.getValue();
+            if (l.getWorld() == null) continue;
+            trList.add(l.getWorld().getName() + "," + l.getBlockX() + "," + l.getBlockY() + "," + l.getBlockZ()
+                    + "," + t.id() + "," + t.sequential() + ","
+                    + String.join(";", t.members().stream().map(String::valueOf).toList()));
+        }
+        yaml.set("next-transformer-id", nextTransformerId);
+        yaml.set("transformers", trList);
 
         YamlConfiguration t = new YamlConfiguration();
         for (Map.Entry<Integer, ItemStack[]> en : tanks.entrySet()) {

@@ -1,12 +1,13 @@
 name: 'RedstoneGenerator'
-version: '1.1.0'
+version: '1.2.0'
 main: 'me.tony.redstonegenerator.RedstoneGeneratorPlugin'
 api-version: '26.3'
+softdepend: [AethieusCore]
 description: 'Amethyst-fuelled redstone generator block that powers linked contraptions in a zone'
 commands:
   rgen:
     description: 'Redstone generator admin command'
-    usage: '/rgen give [player]'
+    usage: '/rgen give [transformer] [player]'
     permission: 'redstonegenerator.admin'
 permissions:
   redstonegenerator.admin:

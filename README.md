@@ -6,7 +6,7 @@ doors, lamps, pistons, rails, crafters, dispensers... - and lets switches in a
 control room turn single contraptions on and off. It is also the power source
 for **Energy Force Field** and **The Gate** when those are installed.
 
-Version **1.1.0** - Paper / Paper API **26.3**.
+Version **1.2.0** - Paper / Paper API **26.3**.
 
 ## Requirements
 
@@ -31,6 +31,11 @@ The jar is `target/RedstoneGenerator.jar`. Drop it into `plugins/` and
    an empty hand picks it up again (its links are not kept; tank fuel drops).
    Breaking it also gives the item back and drops the tank's fuel.
 3. Put **amethyst** in the tank (top row) and switch it **on**.
+
+**Pistons** can push and pull a generator (sticky pistons too). It keeps
+everything: name, tank, on/off, zone and links. Links that end up outside the
+zone after the move are dropped, like when you shrink the radius. The hidden
+redstone blocks that power pistons and other devices still can't be moved.
 
 ## The menu
 
@@ -103,6 +108,35 @@ To add another switch for the same contraptions: in control mode select a
 control that is already linked, then click a new control - it switches the
 same contraptions. Sneak to chain onto a control that is already in use.
 
+## Transformer
+
+A **Generator Transformer** (gilded blackstone, `/rgen give transformer
+[player]`) links up to **5** generators so they share their load. Right-click
+it to open its panel:
+
+| Slot | What |
+|---|---|
+| Top row (centred) | One button per linked generator: amethyst in its tank, energy, the load of its own devices, what it's burning right now. **Click** turns it on/off, **shift-click** unlinks it |
+| Bottom-left | **Network** (invisible with the skin - hover it): generators linked / on, total energy, total load, time left |
+| Bottom | **Link generators** and the **Mode** switch |
+
+- **Link generators**: click it, then left-click generators within
+  `transformer.range` blocks (16, a cube like a zone) to link them; left-click
+  one again to unlink it. Left-click the transformer to finish. A generator
+  can be on only one transformer.
+- **Mode: Balanced**: every linked generator that's on pays a share of the
+  total load, by how much energy it has left, so they run dry together.
+- **Mode: One at a time**: the first generator (leftmost button) that's on
+  and has fuel pays for everything. When it runs dry the next one takes over.
+  The ones waiting their turn don't burn any crystals (The Gate's dialing
+  cost also comes from the one whose turn it is).
+- Each generator keeps its own devices, zone and switch. A generator that runs
+  dry **stays on** while another one on the transformer still has fuel, so its
+  devices (and force fields / gates in its zone) keep running.
+- Only generators that are **on**, loaded and in range share. Breaking the
+  transformer just unlinks everything; nothing else is lost. Pistons can move
+  transformers too.
+
 ## Other plugins
 
 RedstoneGenerator offers a small API that other plugins call by reflection
@@ -125,7 +159,8 @@ The generator window can use a custom background from the resource pack:
 `assets/redstonegenerator/font/gui.json` pointing at
 `textures/gui/container/generator.png` (176-wide 1x art on a 256x256 canvas),
 plus `assets/redstonegenerator/items/blank.json` for the invisible energy
-slot. Players without the pack see a missing-character box - set
+slot. The transformer window uses `textures/gui/container/transformer.png` the
+same way (glyph `\uE001`, `gui.skin.transformer-glyph`). Players without the pack see a missing-character box - set
 `gui.skin.enabled: false` if you don't push the pack to everyone.
 
 ## Permissions
@@ -133,7 +168,7 @@ slot. Players without the pack see a missing-character box - set
 | Node | Default | Grants |
 |---|---|---|
 | `redstonegenerator.use` | everyone | Open and use generators |
-| `redstonegenerator.admin` | op | `/rgen give [player]` |
+| `redstonegenerator.admin` | op | `/rgen give [player]`, `/rgen give transformer [player]` |
 
 ## Configuration (`config.yml`)
 
@@ -143,10 +178,18 @@ slot. Players without the pack see a missing-character box - set
 - `hoppers.enabled` - hoppers feed the tank
 - `pulse.interval-seconds` / `pulse.duration-ticks` - pulse links
 - `zone.default-radius` / `min-radius` / `max-radius`
+- `transformer.range` - how far a generator may be from its transformer
 - `gui.filler` - grey panes in unused slots (off while the skin draws them)
 - `gui.skin.*` - font, glyph, shift, name position / colour, `info-model`
 
-Older config files get new sections (like `energy`) added automatically.
+Older config files get new sections (like `energy` and `transformer`) added
+automatically.
+
+## Changes in 1.2.0
+
+- **Transformer** (gilded blackstone): links up to 5 generators that share
+  their load, balanced or one at a time, with its own panel.
+- **Pistons** can move generators (and transformers), data and all.
 
 ## Changes in 1.1.0
 
