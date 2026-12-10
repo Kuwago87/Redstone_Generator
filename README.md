@@ -190,6 +190,11 @@ automatically.
 - **Transformer** (gilded blackstone): links up to 5 generators that share
   their load, balanced or one at a time, with its own panel.
 - **Pistons** can move generators (and transformers), data and all.
+- **Aethieus Core** (optional soft dependency): the menu skins only show while
+  Aethieus Core sends players the Aethieus resource pack; without it the
+  windows keep the plain look instead of missing textures.
+- The generator and transformer show up in the CustomBlocks `/cb` menu and
+  the Aethieus creative tab.
 
 ## Changes in 1.1.0
 
