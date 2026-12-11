@@ -283,8 +283,15 @@ public final class GeneratorManager {
         pdc.set(keyGen, PersistentDataType.BYTE, (byte) 1);
         pdc.set(keyFuel, PersistentDataType.INTEGER, fuel);
         pdc.set(keyRadius, PersistentDataType.INTEGER, radius);
+        skin(meta, "generator");
         item.setItemMeta(meta);
         return item;
+    }
+
+    /** With Aethieus Core: the item shows the same model as the skinned block. */
+    private static void skin(ItemMeta meta, String id) {
+        org.bukkit.NamespacedKey model = AethieusCore.skinModel(id);
+        if (model != null) meta.setItemModel(model);
     }
 
     public boolean isGeneratorItem(ItemStack item) {
@@ -543,6 +550,7 @@ public final class GeneratorManager {
                 text("so they share their load.", NamedTextColor.GRAY),
                 text("Right-click to open its panel", NamedTextColor.GRAY)));
         meta.getPersistentDataContainer().set(keyTransformer, PersistentDataType.BYTE, (byte) 1);
+        skin(meta, "transformer");
         item.setItemMeta(meta);
         return item;
     }
