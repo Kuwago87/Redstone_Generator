@@ -6,7 +6,7 @@ doors, lamps, pistons, rails, crafters, dispensers... - and lets switches in a
 control room turn single contraptions on and off. It is also the power source
 for **Energy Force Field** and **The Gate** when those are installed.
 
-Version **1.2.0** - Paper / Paper API **26.3**.
+Version **1.3.0** - Paper / Paper API **26.3**.
 
 ## Requirements
 
@@ -203,6 +203,19 @@ same way (glyph `\uE001`, `gui.skin.transformer-glyph`). Players without the pac
 
 Older config files get new sections (like `energy`, `transformer` and `mk2`) added
 automatically.
+
+## Changes in 1.3.0
+
+- **Generator Mk2**: one item that places a sticky piston with the generator
+  on top. The piston lifts the generator while it's off or out of fuel and
+  pulls it back down while it runs. It burns 50% less fuel
+  (`mk2.fuel-multiplier`). `/rgen give mk2 [player]`, the `/cb` menu, or
+  with Aethieus Core: craft a generator + a sticky piston (keeps fuel and zone).
+- **Aethieus Core skins** for the Mk2 generator and its lift piston; the
+  skins slide along when the lift moves.
+- **The Gate's iris** no longer closes on its own when a generator is linked
+  to a DHD, or after a restart (needs The Gate 3.3.2): without controls it
+  stays as it is until switched by hand.
 
 ## Changes in 1.2.0
 
