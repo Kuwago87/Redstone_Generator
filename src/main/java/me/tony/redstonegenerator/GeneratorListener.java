@@ -48,6 +48,20 @@ public final class GeneratorListener implements Listener {
             return;
         }
         if (!manager.isGeneratorItem(e.getItemInHand())) return;
+        if (manager.isMk2Item(e.getItemInHand())) { // a sticky piston with the generator on top, as one item
+            Block at = e.getBlockPlaced();
+            if (!manager.mk2Fits(at)) {
+                e.setCancelled(true);
+                e.getPlayer().sendActionBar(Component.text("The Mk2 needs a free block above it.", NamedTextColor.RED));
+                return;
+            }
+            ItemStack item = e.getItemInHand().asOne();
+            // the world applies the placed block after this event, so build the Mk2 just after
+            org.bukkit.Bukkit.getScheduler().runTask(manager.plugin(), () -> {
+                if (at.getType() == GeneratorManager.BLOCK && !manager.isGenerator(at)) manager.placeMk2(at, item);
+            });
+            return;
+        }
         manager.register(e.getBlockPlaced(), e.getItemInHand());
     }
 
@@ -66,6 +80,15 @@ public final class GeneratorListener implements Listener {
                     NamedTextColor.RED));
             return;
         }
+        Block lifted = manager.mk2OfLift(b);
+        if (lifted != null) { // breaking a Mk2's piston (or its head) takes the whole Mk2
+            e.setCancelled(true);
+            ItemStack item = manager.dismantle(lifted);
+            lifted.setType(Material.AIR);
+            if (p.getGameMode() != GameMode.CREATIVE)
+                b.getWorld().dropItemNaturally(b.getLocation().add(0.5, 0.5, 0.5), item);
+            return;
+        }
         if (manager.isTransformer(b)) { // its generators just carry on alone
             manager.unregisterTransformer(b);
             if (p.getGameMode() != GameMode.CREATIVE) {
@@ -75,11 +98,10 @@ public final class GeneratorListener implements Listener {
             return;
         }
         if (!manager.isGenerator(b)) return;
-        GeneratorManager.State s = manager.read(b);
-        manager.unregister(b); // also drops the fuel in the tank
+        ItemStack item = manager.dismantle(b); // also drops the fuel in the tank (and removes a Mk2's lift)
         if (p.getGameMode() != GameMode.CREATIVE) {
             e.setDropItems(false);
-            b.getWorld().dropItemNaturally(b.getLocation().add(0.5, 0.5, 0.5), manager.createItem(s.fuel(), s.radius()));
+            b.getWorld().dropItemNaturally(b.getLocation().add(0.5, 0.5, 0.5), item);
         }
     }
 
@@ -119,10 +141,9 @@ public final class GeneratorListener implements Listener {
         }
 
         if (p.isSneaking()) { // quick pick-up (breaking it normally works too). Links are not kept.
-            GeneratorManager.State s = manager.read(b);
-            manager.unregister(b); // drops the fuel in the tank
+            ItemStack item = manager.dismantle(b); // drops the fuel in the tank (and removes a Mk2's lift)
             b.setType(Material.AIR);
-            p.getInventory().addItem(manager.createItem(s.fuel(), s.radius()))
+            p.getInventory().addItem(item)
                     .values().forEach(left -> p.getWorld().dropItemNaturally(p.getLocation(), left));
             return;
         }
@@ -500,21 +521,22 @@ public final class GeneratorListener implements Listener {
 
     // ---------- explosions can't break generators, transformers or the hidden redstone blocks ----------
     private boolean protectedBlock(Block b) {
-        return manager.isGenerator(b) || manager.isTransformer(b) || manager.isManagedSpot(b);
+        return manager.isGenerator(b) || manager.isTransformer(b) || manager.isManagedSpot(b)
+                || manager.mk2OfLift(b) != null;
     }
 
     // ---------- pistons move generators and transformers (data and all), never the hidden redstone blocks ----------
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPistonExtend(BlockPistonExtendEvent e) {
         for (Block b : e.getBlocks()) {
-            if (manager.blocksPiston(b)) { e.setCancelled(true); return; }
+            if (manager.blocksPiston(b, e.getBlock())) { e.setCancelled(true); return; }
         }
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPistonRetract(BlockPistonRetractEvent e) {
         for (Block b : e.getBlocks()) {
-            if (manager.blocksPiston(b)) { e.setCancelled(true); return; }
+            if (manager.blocksPiston(b, e.getBlock())) { e.setCancelled(true); return; }
         }
     }
 

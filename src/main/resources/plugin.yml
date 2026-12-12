@@ -7,7 +7,7 @@ description: 'Amethyst-fuelled redstone generator block that powers linked contr
 commands:
   rgen:
     description: 'Redstone generator admin command'
-    usage: '/rgen give [transformer] [player]'
+    usage: '/rgen give [transformer|mk2] [player]'
     permission: 'redstonegenerator.admin'
 permissions:
   redstonegenerator.admin:

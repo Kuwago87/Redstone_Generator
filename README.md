@@ -108,6 +108,24 @@ To add another switch for the same contraptions: in control mode select a
 control that is already linked, then click a new control - it switches the
 same contraptions. Sneak to chain onto a control that is already in use.
 
+## Generator Mk2
+
+An upgrade of the generator that **burns 50% less fuel** for the same load
+(`mk2.fuel-multiplier`). It works exactly like the Mk1 (menu, links, zone,
+tank, transformer).
+
+- **One item, two blocks**: placing it puts a sticky piston (facing up) where
+  you place it, with the generator on top. It needs a free block above.
+- **The lift**: while the generator is switched off or out of fuel, the piston
+  pushes it up; while it's running, the piston pulls it back down. Keep a
+  third block of room above it.
+- **Breaking** the generator, the piston or the piston head (or sneak +
+  right-click with an empty hand) gives the Mk2 item back with its fuel and
+  zone. Other pistons can't move a Mk2 or its piston.
+- **Getting one**: with Aethieus Core installed, craft a Redstone Generator +
+  a sticky piston (anywhere in the grid). The Mk2 keeps the generator's fuel
+  and zone. Without Core: `/rgen give mk2 [player]` or the `/cb` menu.
+
 ## Transformer
 
 A **Generator Transformer** (gilded blackstone, `/rgen give transformer
@@ -179,10 +197,11 @@ same way (glyph `\uE001`, `gui.skin.transformer-glyph`). Players without the pac
 - `pulse.interval-seconds` / `pulse.duration-ticks` - pulse links
 - `zone.default-radius` / `min-radius` / `max-radius`
 - `transformer.range` - how far a generator may be from its transformer
+- `mk2.fuel-multiplier` - fuel the Mk2 burns compared to the Mk1 (0.5 = half)
 - `gui.filler` - grey panes in unused slots (off while the skin draws them)
 - `gui.skin.*` - font, glyph, shift, name position / colour, `info-model`
 
-Older config files get new sections (like `energy` and `transformer`) added
+Older config files get new sections (like `energy`, `transformer` and `mk2`) added
 automatically.
 
 ## Changes in 1.2.0

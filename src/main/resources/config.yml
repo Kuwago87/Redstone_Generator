@@ -26,6 +26,9 @@ pulse:
 transformer:
   # how far (in blocks, a cube like a zone) a generator may be from its transformer
   range: 16
+mk2:
+  # how much fuel the Redstone Generator Mk2 burns compared to the Mk1 (0.5 = 50% less)
+  fuel-multiplier: 0.5
 zone:
   default-radius: 8
   min-radius: 2

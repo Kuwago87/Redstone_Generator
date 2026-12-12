@@ -17,6 +17,7 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
         saveDefaultConfig();
         migrateEnergyConfig();
         migrateTransformerConfig();
+        migrateMk2Config();
         manager = new GeneratorManager(this);
         manager.load();
         getServer().getPluginManager().registerEvents(new GeneratorListener(manager), this);
@@ -33,7 +34,44 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
     /** API for the CustomBlocks menu (looked up by name): the Redstone Generator and the Generator Transformer. */
     public java.util.List<org.bukkit.inventory.ItemStack> customItems(Player viewer) {
         if (manager == null) return java.util.List.of();
-        return java.util.List.of(manager.createItem(0, manager.defaultRadius()), manager.createTransformerItem());
+        return java.util.List.of(manager.createItem(0, manager.defaultRadius()),
+                manager.createMk2Item(0, manager.defaultRadius()), manager.createTransformerItem());
+    }
+
+    /**
+     * API for Aethieus Core's recipes (looked up by name): which of this plugin's items this is -
+     * "generator", "generator_mk2", "transformer" - or null.
+     */
+    public String customItemId(org.bukkit.inventory.ItemStack item) {
+        if (manager == null || item == null) return null;
+        if (manager.isMk2Item(item)) return "generator_mk2";
+        if (manager.isGeneratorItem(item)) return "generator";
+        if (manager.isTransformerItem(item)) return "transformer";
+        return null;
+    }
+
+    /**
+     * API for Aethieus Core's recipes: makes one of this plugin's items. The ingredients are the crafting
+     * grid (may be empty): a Mk2 made from a Mk1 keeps the Mk1's fuel and zone radius.
+     */
+    public org.bukkit.inventory.ItemStack customItem(String id, java.util.List<org.bukkit.inventory.ItemStack> ingredients) {
+        if (manager == null || id == null) return null;
+        int fuel = 0, radius = manager.defaultRadius();
+        if (ingredients != null) {
+            for (org.bukkit.inventory.ItemStack in : ingredients) {
+                if (manager.isGeneratorItem(in)) {
+                    fuel = manager.itemFuel(in);
+                    radius = manager.itemRadius(in);
+                    break;
+                }
+            }
+        }
+        return switch (id) {
+            case "generator" -> manager.createItem(fuel, radius);
+            case "generator_mk2" -> manager.createMk2Item(fuel, radius);
+            case "transformer" -> manager.createTransformerItem();
+            default -> null;
+        };
     }
 
     /**
@@ -60,6 +98,17 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
                                        java.util.function.BiPredicate<Player, org.bukkit.block.Block> mayLink,
                                        java.util.function.BiConsumer<org.bukkit.block.Block, Boolean> apply) {
         if (manager != null) manager.registerExternal(name, isTarget, mayLink, apply);
+    }
+
+    /**
+     * Same, for blocks that must stay off until someone switches them on by hand (The Gate's iris): without
+     * a lever or button linked, they don't follow the generator. Switched on by hand is saved over restarts.
+     */
+    public void registerExternalTarget(String name, java.util.function.Predicate<org.bukkit.block.Block> isTarget,
+                                       java.util.function.BiPredicate<Player, org.bukkit.block.Block> mayLink,
+                                       java.util.function.BiConsumer<org.bukkit.block.Block, Boolean> apply,
+                                       boolean startsOff) {
+        if (manager != null) manager.registerExternal(name, isTarget, mayLink, apply, startsOff);
     }
 
     /**
@@ -131,6 +180,24 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
         reloadConfig();
     }
 
+    /** Adds the Mk2 settings to a config.yml written by an older version (keeps its comments). */
+    private void migrateMk2Config() {
+        if (getConfig().isSet("mk2")) return;
+        java.io.File f = new java.io.File(getDataFolder(), "config.yml");
+        if (!f.isFile()) return;
+        String nl = System.lineSeparator();
+        try (java.io.FileWriter w = new java.io.FileWriter(f, true)) {
+            w.write(nl + "# --- Added automatically by a RedstoneGenerator update ---" + nl);
+            w.write("mk2:" + nl);
+            w.write("  # how much fuel the Redstone Generator Mk2 burns compared to the Mk1 (0.5 = 50% less)" + nl);
+            w.write("  fuel-multiplier: 0.5" + nl);
+        } catch (java.io.IOException ex) {
+            getLogger().log(java.util.logging.Level.WARNING, "Could not add the Mk2 settings to config.yml", ex);
+            return;
+        }
+        reloadConfig();
+    }
+
     /** Adds the transformer settings to a config.yml written by an older version (keeps its comments). */
     private void migrateTransformerConfig() {
         if (getConfig().isSet("transformer")) return;
@@ -157,9 +224,10 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
         if (args.length >= 1 && args[0].equalsIgnoreCase("give")) {
-            // /rgen give [player]  or  /rgen give transformer [player]
+            // /rgen give [player], /rgen give transformer [player] or /rgen give mk2 [player]
             boolean transformer = args.length >= 2 && args[1].equalsIgnoreCase("transformer");
-            int playerArg = transformer ? 2 : 1;
+            boolean mk2 = args.length >= 2 && args[1].equalsIgnoreCase("mk2");
+            int playerArg = transformer || mk2 ? 2 : 1;
             Player target = args.length > playerArg
                     ? Bukkit.getPlayerExact(args[playerArg])
                     : (sender instanceof Player p ? p : null);
@@ -168,14 +236,17 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
                 return true;
             }
             target.getInventory()
-                    .addItem(transformer ? manager.createTransformerItem() : manager.createItem(0, manager.defaultRadius()))
+                    .addItem(transformer ? manager.createTransformerItem()
+                            : mk2 ? manager.createMk2Item(0, manager.defaultRadius())
+                            : manager.createItem(0, manager.defaultRadius()))
                     .values()
                     .forEach(left -> target.getWorld().dropItemNaturally(target.getLocation(), left));
-            sender.sendMessage(Component.text("Gave a " + (transformer ? "Generator Transformer" : "Redstone Generator")
+            sender.sendMessage(Component.text("Gave a " + (transformer ? "Generator Transformer"
+                    : mk2 ? "Redstone Generator Mk2" : "Redstone Generator")
                     + " to " + target.getName(), NamedTextColor.GREEN));
             return true;
         }
-        sender.sendMessage(Component.text("Usage: /" + label + " give [transformer] [player]", NamedTextColor.YELLOW));
+        sender.sendMessage(Component.text("Usage: /" + label + " give [transformer|mk2] [player]", NamedTextColor.YELLOW));
         return true;
     }
 }

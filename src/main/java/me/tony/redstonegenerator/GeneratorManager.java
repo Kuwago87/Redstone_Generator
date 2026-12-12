@@ -116,11 +116,13 @@ public final class GeneratorManager {
      * continuous-linked and switched by controls like any contraption.
      * isTarget: is this block one of theirs. mayLink: may this player link it. apply: switch it on/off
      * (called every second while the generator runs, so it must be cheap when nothing changes).
+     * startsOff: without controls it stays off until switched on by hand (requestExternalState), instead
+     * of running with the generator - e.g. The Gate's iris, which must not close on its own.
      */
     private record External(String name, Predicate<Block> isTarget, BiPredicate<Player, Block> mayLink,
-                            BiConsumer<Block, Boolean> apply) { }
+                            BiConsumer<Block, Boolean> apply, boolean startsOff) { }
 
-    private static final Material BLOCK = Material.NETHERITE_BLOCK;
+    static final Material BLOCK = Material.NETHERITE_BLOCK;
 
     /**
      * A transformer (gilded blackstone): up to 5 generators, by id in link order, that share their load.
@@ -146,6 +148,9 @@ public final class GeneratorManager {
     private final NamespacedKey keyFuel;
     private final NamespacedKey keyRadius;
     private final NamespacedKey keyTransformer;
+    private final NamespacedKey keyMk2;
+    // generator ids that are a Mk2 (with a lift piston and a lower fuel burn) - saved to generators.yml
+    private final Set<Integer> mk2 = new HashSet<>();
     // transformers by block (saved to generators.yml)
     private final Map<Location, Transformer> transformers = new HashMap<>();
     // players linking generators to a transformer: player -> transformer
@@ -174,6 +179,8 @@ public final class GeneratorManager {
     private final Set<Location> toggled = new HashSet<>();
     // contraptions without controls that another plugin switched off by hand (e.g. a force field's own lectern)
     private final Set<Location> manualOff = new HashSet<>();
+    // "starts off" contraptions without controls that were switched on by hand (saved to generators.yml)
+    private final Set<Location> manualOn = new HashSet<>();
     // linked blocks already put into the right state since the server started
     private final Set<Location> synced = new HashSet<>();
     // blocks this plugin changed recently (observers must not react to our own changes): location -> time in ms
@@ -205,6 +212,7 @@ public final class GeneratorManager {
         this.keyFuel = new NamespacedKey(plugin, "fuel");
         this.keyRadius = new NamespacedKey(plugin, "radius");
         this.keyTransformer = new NamespacedKey(plugin, "transformer");
+        this.keyMk2 = new NamespacedKey(plugin, "mk2");
         this.file = new File(plugin.getDataFolder(), "generators.yml");
         this.tanksFile = new File(plugin.getDataFolder(), "tanks.yml");
     }
@@ -273,17 +281,39 @@ public final class GeneratorManager {
 
     // ---------- item ----------
     public ItemStack createItem(int fuel, int radius) {
+        return createItem(fuel, radius, false);
+    }
+
+    /** The Mk2: places the generator on a sticky piston that lifts it while it's off, and burns less fuel. */
+    public ItemStack createMk2Item(int fuel, int radius) {
+        return createItem(fuel, radius, true);
+    }
+
+    private ItemStack createItem(int fuel, int radius, boolean isMk2) {
         ItemStack item = new ItemStack(BLOCK);
         ItemMeta meta = item.getItemMeta();
-        meta.displayName(text("Redstone Generator", NamedTextColor.RED));
-        meta.lore(List.of(
-                text("Right-click to open the control panel", NamedTextColor.GRAY),
-                text("Fuel: amethyst shards, buds and clusters", NamedTextColor.LIGHT_PURPLE)));
+        if (isMk2) {
+            meta.displayName(text("Redstone Generator Mk2", NamedTextColor.RED));
+            int saved = (int) Math.round((1.0 - mk2FuelMultiplier()) * 100);
+            meta.lore(List.of(
+                    text("Right-click to open the control panel", NamedTextColor.GRAY),
+                    text("Fuel: amethyst shards, buds and clusters", NamedTextColor.LIGHT_PURPLE),
+                    text("Burns " + saved + "% less fuel than the Mk1", NamedTextColor.GREEN),
+                    text("Sits on a sticky piston: up while off, down while running", NamedTextColor.GRAY),
+                    text("Needs 3 blocks of height", NamedTextColor.DARK_GRAY)));
+        } else {
+            meta.displayName(text("Redstone Generator", NamedTextColor.RED));
+            meta.lore(List.of(
+                    text("Right-click to open the control panel", NamedTextColor.GRAY),
+                    text("Fuel: amethyst shards, buds and clusters", NamedTextColor.LIGHT_PURPLE)));
+        }
         PersistentDataContainer pdc = meta.getPersistentDataContainer();
         pdc.set(keyGen, PersistentDataType.BYTE, (byte) 1);
+        if (isMk2) pdc.set(keyMk2, PersistentDataType.BYTE, (byte) 1);
+        String skinId = isMk2 ? "generator_mk2" : "generator";
         pdc.set(keyFuel, PersistentDataType.INTEGER, fuel);
         pdc.set(keyRadius, PersistentDataType.INTEGER, radius);
-        skin(meta, "generator");
+        skin(meta, skinId);
         item.setItemMeta(meta);
         return item;
     }
@@ -299,6 +329,111 @@ public final class GeneratorManager {
                 && item.getItemMeta().getPersistentDataContainer().has(keyGen, PersistentDataType.BYTE);
     }
 
+    RedstoneGeneratorPlugin plugin() {
+        return plugin;
+    }
+
+    public boolean isMk2Item(ItemStack item) {
+        return isGeneratorItem(item) && item.getItemMeta().getPersistentDataContainer().has(keyMk2, PersistentDataType.BYTE);
+    }
+
+    /** Fuel and zone radius stored on a generator item (for the Mk1 -> Mk2 upgrade). */
+    public int itemFuel(ItemStack item) {
+        return item.getItemMeta().getPersistentDataContainer().getOrDefault(keyFuel, PersistentDataType.INTEGER, 0);
+    }
+
+    public int itemRadius(ItemStack item) {
+        return item.getItemMeta().getPersistentDataContainer().getOrDefault(keyRadius, PersistentDataType.INTEGER, defaultRadius());
+    }
+
+    // ---------- Mk2 ----------
+    /** How much of the Mk1's fuel the Mk2 burns for the same load (0.5 = half). */
+    public double mk2FuelMultiplier() {
+        return Math.max(0.05, Math.min(1.0, plugin.getConfig().getDouble("mk2.fuel-multiplier", 0.5)));
+    }
+
+    public boolean isMk2(State s) {
+        return s != null && mk2.contains(s.id());
+    }
+
+    private double burnMultiplier(State s) {
+        return isMk2(s) ? mk2FuelMultiplier() : 1.0;
+    }
+
+    private static boolean isLiftPiston(Block b, boolean extended) {
+        return b.getType() == Material.STICKY_PISTON && b.getBlockData() instanceof org.bukkit.block.data.type.Piston p
+                && p.getFacing() == BlockFace.UP && p.isExtended() == extended;
+    }
+
+    private static boolean isLiftHead(Block b) {
+        return b.getType() == Material.PISTON_HEAD && b.getBlockData() instanceof org.bukkit.block.data.type.PistonHead h
+                && h.getFacing() == BlockFace.UP;
+    }
+
+    /** The lift piston under a generator: right under it (down), or under its piston head (up). Null if none. */
+    public Block liftPiston(Block gen) {
+        Block below = gen.getRelative(BlockFace.DOWN);
+        if (isLiftPiston(below, false)) return below;
+        if (isLiftHead(below)) {
+            Block piston = below.getRelative(BlockFace.DOWN);
+            if (isLiftPiston(piston, true)) return piston;
+        }
+        return null;
+    }
+
+    /** The Mk2 generator this lift piston or piston head belongs to, or null. */
+    public Block mk2OfLift(Block b) {
+        Block piston = null;
+        if (isLiftPiston(b, false) || isLiftPiston(b, true)) piston = b;
+        else if (isLiftHead(b)) piston = b.getRelative(BlockFace.DOWN);
+        if (piston == null) return null;
+        for (int up = 1; up <= 2; up++) {
+            Block gen = piston.getRelative(BlockFace.UP, up);
+            if (isGenerator(gen) && isMk2(read(gen)) && piston.equals(liftPiston(gen))) return gen;
+        }
+        return null;
+    }
+
+    /** Off or out of fuel: the piston pushes the generator up. Running: it pulls it back down. */
+    private void updateLift(Location loc, State s) {
+        Block piston = liftPiston(loc.getBlock());
+        if (piston == null) return;
+        setPowerSpot(loc.getWorld(), BlockPos.of(piston), !running(loc, s));
+    }
+
+    /** Takes away a Mk2's lift: its hidden redstone block, piston head and piston. */
+    public void removeLift(Block gen) {
+        Block piston = liftPiston(gen);
+        if (piston == null) return;
+        setPowerSpot(gen.getWorld(), BlockPos.of(piston), false);
+        Block head = piston.getRelative(BlockFace.UP);
+        if (isLiftHead(head)) head.setType(Material.AIR, false);
+        piston.setType(Material.AIR, false);
+    }
+
+    /** Is there room for a Mk2 placed here (the generator goes on the block above)? */
+    public boolean mk2Fits(Block at) {
+        if (at.getY() + 1 >= at.getWorld().getMaxHeight()) return false;
+        Block gen = at.getRelative(BlockFace.UP);
+        return gen.getType().isAir() || gen.isReplaceable();
+    }
+
+    /**
+     * Builds a Mk2 from its item: the sticky piston (facing up) at the placed spot and the generator on top.
+     * False if there's no room above.
+     */
+    public boolean placeMk2(Block at, ItemStack item) {
+        if (!mk2Fits(at)) return false;
+        Block gen = at.getRelative(BlockFace.UP);
+        org.bukkit.block.data.type.Piston data = (org.bukkit.block.data.type.Piston) Material.STICKY_PISTON.createBlockData();
+        data.setFacing(BlockFace.UP);
+        data.setExtended(false);
+        at.setBlockData(data, false);
+        gen.setType(BLOCK, false);
+        register(gen, item);
+        return true;
+    }
+
     // ---------- generator block ----------
     public boolean isGenerator(Block block) {
         return block.getType() == BLOCK && generators.containsKey(block.getLocation());
@@ -308,7 +443,9 @@ public final class GeneratorManager {
         PersistentDataContainer pdc = item.getItemMeta().getPersistentDataContainer();
         int fuel = pdc.getOrDefault(keyFuel, PersistentDataType.INTEGER, 0);
         int radius = pdc.getOrDefault(keyRadius, PersistentDataType.INTEGER, defaultRadius());
-        generators.put(block.getLocation(), new State(nextId++, fuel, false, radius, Set.of(), Set.of(), Map.of()));
+        int id = nextId++;
+        if (pdc.has(keyMk2, PersistentDataType.BYTE)) mk2.add(id);
+        generators.put(block.getLocation(), new State(id, fuel, false, radius, Set.of(), Set.of(), Map.of()));
         save();
     }
 
@@ -320,6 +457,7 @@ public final class GeneratorManager {
         for (BlockPos pos : s.links()) releaseTarget(w, pos);
         dropTank(block.getLocation(), s.id());
         leaveTransformer(s.id());
+        mk2.remove(s.id());
         save();
     }
 
@@ -706,13 +844,17 @@ public final class GeneratorManager {
     /** Energy this generator can draw on: its own, or its whole network's. */
     private int reachableEnergy(Location gen, State s) {
         List<Location> sup = suppliers(gen);
-        if (sup.isEmpty()) return s.fuel() + tankSeconds(s.id());
+        if (sup.isEmpty()) return effectiveEnergy(s);
         int total = 0;
         for (Location l : sup) {
-            State st = generators.get(l);
-            total += st.fuel() + tankSeconds(st.id());
+            total += effectiveEnergy(generators.get(l));
         }
-        return Math.max(total, s.fuel() + tankSeconds(s.id()));
+        return Math.max(total, effectiveEnergy(s));
+    }
+
+    /** Energy a generator can deliver: its fuel, worth more in a Mk2 (it burns less per unit of energy). */
+    private int effectiveEnergy(State s) {
+        return (int) Math.floor((s.fuel() + tankSeconds(s.id())) / burnMultiplier(s));
     }
 
     /** The generator paying for its transformer right now in one-at-a-time mode (null if none). */
@@ -840,6 +982,28 @@ public final class GeneratorManager {
     /** Generators and transformers can be pushed and pulled; the hidden redstone blocks can't. */
     public boolean blocksPiston(Block b) {
         return isManagedSpot(b);
+    }
+
+    /** Only a Mk2's own lift may move it, and nothing moves its lift piston. */
+    public boolean blocksPiston(Block b, Block piston) {
+        if (isManagedSpot(b) || mk2OfLift(b) != null) return true;
+        if (isGenerator(b) && isMk2(read(b))) {
+            Block lift = liftPiston(b);
+            return lift != null && !lift.equals(piston);
+        }
+        return false;
+    }
+
+    /**
+     * Takes a generator apart and returns its item (Mk1 or Mk2, with its fuel and zone). A Mk2 loses its
+     * lift too. Fuel in the tank is dropped; the generator block itself is left for the caller.
+     */
+    public ItemStack dismantle(Block gen) {
+        State s = read(gen);
+        boolean isMk2 = isMk2(s);
+        if (isMk2) removeLift(gen);
+        unregister(gen);
+        return isMk2 ? createMk2Item(s.fuel(), s.radius()) : createItem(s.fuel(), s.radius());
     }
 
     /**
@@ -1035,8 +1199,7 @@ public final class GeneratorManager {
         if (!from.contains(loc)) from.add(loc);
         int total = 0;
         for (Location l : from) {
-            State st = generators.get(l);
-            total += st.fuel() + tankSeconds(st.id());
+            total += effectiveEnergy(generators.get(l));
         }
         if (total < amount) return false;
         int need = amount;
@@ -1048,8 +1211,21 @@ public final class GeneratorManager {
         return true;
     }
 
-    /** Burns up to this much energy from one generator (its burning item, then its tank). Returns how much. */
+    /**
+     * Delivers up to this much energy from one generator (its burning item, then its tank). A Mk2 burns less
+     * fuel for it. Returns how much energy was delivered.
+     */
     private int takeEnergy(Location loc, int amount) {
+        State s = generators.get(loc);
+        if (s == null) return 0;
+        double mult = burnMultiplier(s);
+        int raw = (int) Math.ceil(amount * mult);
+        int burned = burnRaw(loc, raw);
+        return burned >= raw ? amount : (int) Math.floor(burned / mult);
+    }
+
+    /** Burns up to this much fuel from one generator. Returns how much. */
+    private int burnRaw(Location loc, int amount) {
         State s = generators.get(loc);
         if (s == null) return 0;
         int need = amount;
@@ -1069,9 +1245,22 @@ public final class GeneratorManager {
     /** Lets another plugin make its own blocks linkable (continuous links + controls). Replaces an earlier registration with the same name. */
     public void registerExternal(String name, Predicate<Block> isTarget, BiPredicate<Player, Block> mayLink,
                                  BiConsumer<Block, Boolean> apply) {
+        registerExternal(name, isTarget, mayLink, apply, false);
+    }
+
+    /** Same, and startsOff: without controls the block stays off until switched on by hand (see External). */
+    public void registerExternal(String name, Predicate<Block> isTarget, BiPredicate<Player, Block> mayLink,
+                                 BiConsumer<Block, Boolean> apply, boolean startsOff) {
         externals.removeIf(x -> x.name().equals(name));
-        externals.add(new External(name, isTarget, mayLink, apply));
+        externals.add(new External(name, isTarget, mayLink, apply, startsOff));
         plugin.getLogger().info(name + " registered its blocks as linkable contraptions.");
+    }
+
+    /** Is the block at this position a "starts off" contraption (only checked while its chunk is loaded)? */
+    private boolean startsOff(World w, BlockPos p) {
+        if (externals.isEmpty() || !w.isChunkLoaded(p.x() >> 4, p.z() >> 4)) return false;
+        External x = externalFor(w.getBlockAt(p.x(), p.y(), p.z()));
+        return x != null && x.startsOff();
     }
 
     private External externalFor(Block b) {
@@ -1169,7 +1358,23 @@ public final class GeneratorManager {
     /** Every generator and transformer block and its skin id, for Aethieus Core's block skins. */
     public Map<Location, String> blockSkins() {
         Map<Location, String> out = new HashMap<>();
-        for (Location l : generators.keySet()) out.put(l.clone(), "generator");
+        for (Map.Entry<Location, State> e : generators.entrySet()) {
+            Location l = e.getKey();
+            if (!isMk2(e.getValue())) {
+                out.put(l.clone(), "generator");
+                continue;
+            }
+            out.put(l.clone(), "generator_mk2");
+            if (l.getWorld() == null || !l.isChunkLoaded()) continue;
+            Block piston = liftPiston(l.getBlock()); // its lift: one piston, or base + head while extended
+            if (piston == null) continue;
+            if (isLiftPiston(piston, true)) {
+                out.put(piston.getLocation(), "mk2_piston_base");
+                out.put(piston.getRelative(BlockFace.UP).getLocation(), "mk2_piston_head");
+            } else {
+                out.put(piston.getLocation(), "mk2_piston");
+            }
+        }
         for (Location l : transformers.keySet()) out.put(l.clone(), "transformer");
         return out;
     }
@@ -1275,6 +1480,7 @@ public final class GeneratorManager {
             gates = g;
             toggled.remove(new Location(w, pos.x(), pos.y(), pos.z()));
             manualOff.remove(new Location(w, pos.x(), pos.y(), pos.z()));
+            if (manualOn.remove(new Location(w, pos.x(), pos.y(), pos.z()))) dirty = true;
         } else {
             set.add(pos);
             linked = true;
@@ -1375,6 +1581,7 @@ public final class GeneratorManager {
         if (!hadControls || set.isEmpty()) { // fresh start: toggled off
             toggled.remove(new Location(gen.getWorld(), tp.x(), tp.y(), tp.z()));
             manualOff.remove(new Location(gen.getWorld(), tp.x(), tp.y(), tp.z()));
+            if (manualOn.remove(new Location(gen.getWorld(), tp.x(), tp.y(), tp.z()))) dirty = true;
         }
         State ns = s.withGates(gates);
         write(gen, ns);
@@ -1437,7 +1644,9 @@ public final class GeneratorManager {
             }
             Set<BlockPos> controls = s.gates().get(pos);
             if (controls == null || controls.isEmpty()) {
-                if (on) manualOff.remove(tl); else manualOff.add(tl);
+                if (startsOff(w, pos)) {
+                    if (on ? manualOn.add(tl) : manualOn.remove(tl)) dirty = true;
+                } else if (on) manualOff.remove(tl); else manualOff.add(tl);
             } else {
                 List<Block> levers = new ArrayList<>();
                 for (BlockPos c : controls) {
@@ -1477,8 +1686,12 @@ public final class GeneratorManager {
 
     private boolean gateOpen(World w, State s, BlockPos target) {
         Set<BlockPos> controls = s.gates().get(target);
-        if (controls == null || controls.isEmpty()) { // no controls: runs with the generator (unless switched off by hand)
-            return !manualOff.contains(new Location(w, target.x(), target.y(), target.z()));
+        if (controls == null || controls.isEmpty()) {
+            Location tl = new Location(w, target.x(), target.y(), target.z());
+            // "starts off" (The Gate's iris): only on once switched on by hand
+            if (startsOff(w, target)) return manualOn.contains(tl);
+            // no controls: runs with the generator (unless switched off by hand)
+            return !manualOff.contains(tl);
         }
         if (toggled.contains(new Location(w, target.x(), target.y(), target.z()))) return true; // toggled on by a button/observer
         for (BlockPos c : controls) {
@@ -1981,6 +2194,7 @@ public final class GeneratorManager {
                 for (BlockPos pos : s.links()) releaseTarget(w, pos);
                 dropTank(loc, s.id());
                 leaveTransformer(s.id());
+                mk2.remove(s.id());
                 continue;
             }
             // after a server start: put every linked block in the state it should have (closed doors for off
@@ -1991,6 +2205,7 @@ public final class GeneratorManager {
                 applyTarget(w, s, pos, false);
                 synced.add(tl);
             }
+            if (isMk2(s)) updateLift(loc, s);
             if (!s.active()) {
                 lastLoad.remove(s.id());
                 lastDemand.remove(s.id());
@@ -2010,7 +2225,7 @@ public final class GeneratorManager {
             if (need0 == null) continue;
             State s = entry.getValue();
             World w = loc.getWorld();
-            double pay = charge.getOrDefault(loc, 0.0);
+            double pay = charge.getOrDefault(loc, 0.0) * burnMultiplier(s); // a Mk2 burns less for the same load
             lastDemand.put(s.id(), need0);
             lastLoad.put(s.id(), pay);
             double carry = drainCarry.getOrDefault(s.id(), 0.0) + pay;
@@ -2036,6 +2251,7 @@ public final class GeneratorManager {
                 drainCarry.remove(s.id());
                 applyLinks(w, off, false);
                 syncLevers(loc.getBlock(), false);
+                if (isMk2(off)) updateLift(loc, off); // ran dry: up it goes
                 continue;
             }
             applyLinks(w, ns, true);
@@ -2104,6 +2320,8 @@ public final class GeneratorManager {
         if (file.exists()) {
             YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
             nextId = Math.max(1, yaml.getInt("next-id", 1));
+            mk2.clear();
+            mk2.addAll(yaml.getIntegerList("mk2"));
             for (String entry : yaml.getStringList("generators")) {
                 // world,x,y,z,fuel,active,radius,links,id,pulseLinks,gates  (older saves have fewer fields)
                 String[] p = entry.split(",", -1);
@@ -2156,6 +2374,17 @@ public final class GeneratorManager {
                     }
                     transformers.put(l, new Transformer(id, Boolean.parseBoolean(p[5]), members));
                     nextTransformerId = Math.max(nextTransformerId, id + 1);
+                } catch (RuntimeException ignored) { }
+            }
+            // "starts off" contraptions (iris) that were switched on by hand
+            manualOn.clear();
+            for (String entry : yaml.getStringList("manual-on")) {
+                String[] p = entry.split(",", -1);
+                if (p.length != 4) continue;
+                World w = Bukkit.getWorld(p[0]);
+                if (w == null) continue;
+                try {
+                    manualOn.add(new Location(w, Integer.parseInt(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3])));
                 } catch (RuntimeException ignored) { }
             }
             // temporary pulse blocks that were still there when the server stopped: remove them
@@ -2251,9 +2480,16 @@ public final class GeneratorManager {
         }
         YamlConfiguration yaml = new YamlConfiguration();
         yaml.set("next-id", nextId);
+        yaml.set("mk2", new ArrayList<>(mk2));
         yaml.set("generators", out);
         yaml.set("power-spots", spotList);
         yaml.set("pulse-blocks", pulseList);
+        List<String> manualOnList = new ArrayList<>();
+        for (Location l : manualOn) {
+            if (l.getWorld() == null) continue;
+            manualOnList.add(l.getWorld().getName() + "," + l.getBlockX() + "," + l.getBlockY() + "," + l.getBlockZ());
+        }
+        yaml.set("manual-on", manualOnList);
         List<String> trList = new ArrayList<>();
         for (Map.Entry<Location, Transformer> en : transformers.entrySet()) {
             Location l = en.getKey();
