@@ -122,7 +122,7 @@ tank, transformer).
 - **Breaking** the generator, the piston or the piston head (or sneak +
   right-click with an empty hand) gives the Mk2 item back with its fuel and
   zone. Other pistons can't move a Mk2 or its piston.
-- **Getting one**: with Aethieus Core installed, craft a Redstone Generator +
+- **Getting one**: with Aetherius Core installed, craft a Redstone Generator +
   a sticky piston (anywhere in the grid). The Mk2 keeps the generator's fuel
   and zone. Without Core: `/rgen give mk2 [player]` or the `/cb` menu.
 
@@ -210,8 +210,8 @@ automatically.
   on top. The piston lifts the generator while it's off or out of fuel and
   pulls it back down while it runs. It burns 50% less fuel
   (`mk2.fuel-multiplier`). `/rgen give mk2 [player]`, the `/cb` menu, or
-  with Aethieus Core: craft a generator + a sticky piston (keeps fuel and zone).
-- **Aethieus Core skins** for the Mk2 generator and its lift piston; the
+  with Aetherius Core: craft a generator + a sticky piston (keeps fuel and zone).
+- **Aetherius Core skins** for the Mk2 generator and its lift piston; the
   skins slide along when the lift moves.
 - **The Gate's iris** no longer closes on its own when a generator is linked
   to a DHD, or after a restart (needs The Gate 3.3.2): without controls it
@@ -222,11 +222,11 @@ automatically.
 - **Transformer** (gilded blackstone): links up to 5 generators that share
   their load, balanced or one at a time, with its own panel.
 - **Pistons** can move generators (and transformers), data and all.
-- **Aethieus Core** (optional soft dependency): the menu skins only show while
-  Aethieus Core sends players the Aethieus resource pack; without it the
+- **Aetherius Core** (optional soft dependency): the menu skins only show while
+  Aetherius Core sends players the Aetherius resource pack; without it the
   windows keep the plain look instead of missing textures.
 - The generator and transformer show up in the CustomBlocks `/cb` menu and
-  the Aethieus creative tab.
+  the Aetherius creative tab.
 
 ## Changes in 1.1.0
 

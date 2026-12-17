@@ -43,7 +43,7 @@ public final class GeneratorGui implements InventoryHolder {
     /** With the skin on, the title is just a glyph that the resource pack draws as the whole window background. */
     private static Component title(GeneratorManager.State state, GeneratorManager m) {
         if (!m.skinEnabled()) {
-            return Component.text("Redstone Generator #" + state.id(), NamedTextColor.DARK_RED);
+            return Component.text("Generator " + m.markOf(state) + " #" + state.id(), NamedTextColor.DARK_RED);
         }
         // the shift character moves the glyph to the window's left edge; white so the texture isn't tinted
         Component skin = Component.text(m.skinShift() + m.skinGlyph(), NamedTextColor.WHITE)
@@ -52,7 +52,7 @@ public final class GeneratorGui implements InventoryHolder {
         // after the glyph the cursor sits at the right edge of the art: step back to where a normal title starts
         Component back = Component.text(m.shiftBack(m.skinNameShift()), NamedTextColor.WHITE)
                 .font(Key.key(m.skinFont()));
-        Component name = Component.text("Redstone Generator #" + state.id(), m.skinNameColor())
+        Component name = Component.text("Generator " + m.markOf(state) + " #" + state.id(), m.skinNameColor())
                 .font(Key.key("minecraft:default"));
         return Component.empty().decoration(TextDecoration.ITALIC, false)
                 .append(skin).append(back).append(name);

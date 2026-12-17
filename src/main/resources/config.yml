@@ -26,6 +26,9 @@ pulse:
 transformer:
   # how far (in blocks, a cube like a zone) a generator may be from its transformer
   range: 16
+control-panel:
+  # no distance limit: things on a switch are capped by their generator's zone instead
+  # no limit on how many things one switch (15 per panel) can switch
 mk2:
   # how much fuel the Redstone Generator Mk2 burns compared to the Mk1 (0.5 = 50% less)
   fuel-multiplier: 0.5
@@ -37,15 +40,17 @@ gui:
   # grey glass panes in the unused slots while the skin is showing (always on without it)
   filler: false
   skin:
-    # shows the resource pack skin on the generator window - only while the Aethieus Core plugin sends
-    # players the Aethieus resource pack (without Aethieus Core the windows keep the plain look)
+    # shows the resource pack skin on the generator window - only while the Aetherius Core plugin sends
+    # players the Aetherius resource pack (without Aetherius Core the windows keep the plain look)
     enabled: true
     font: "redstonegenerator:gui"
     glyph: "\uE000"
     # the transformer window's background (same font)
     transformer-glyph: "\uE001"
+    # the control panel window's background (same font)
+    panel-glyph: "\uE002"
     shift: "\uF808"
-    # the generator's name ("Redstone Generator #N") drawn on top of the skin
+    # the generator's name ("Generator Mk1 #N") drawn on top of the skin
     show-name: true
     # pixels to step back after the skin so the name starts at the left of the window
     # (176-wide art needs 169; raise it to move the name left, lower it to move it right)

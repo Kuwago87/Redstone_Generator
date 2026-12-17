@@ -11,6 +11,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class RedstoneGeneratorPlugin extends JavaPlugin {
 
     private GeneratorManager manager;
+    private ControlPanels panels;
 
     @Override
     public void onEnable() {
@@ -18,9 +19,14 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
         migrateEnergyConfig();
         migrateTransformerConfig();
         migrateMk2Config();
+        migrateControlPanelConfig();
         manager = new GeneratorManager(this);
         manager.load();
         getServer().getPluginManager().registerEvents(new GeneratorListener(manager), this);
+        panels = new ControlPanels(this, manager);
+        panels.load();
+        getServer().getPluginManager().registerEvents(panels, this);
+        getServer().getScheduler().runTaskTimer(this, panels::linkFeedback, 20L, 20L);
         // once per second: burn fuel
         getServer().getScheduler().runTaskTimer(this, manager::tick, 20L, 20L);
         // hoppers pointing into a generator feed its tank (vanilla hopper speed: one item every 8 ticks)
@@ -35,23 +41,27 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
     public java.util.List<org.bukkit.inventory.ItemStack> customItems(Player viewer) {
         if (manager == null) return java.util.List.of();
         return java.util.List.of(manager.createItem(0, manager.defaultRadius()),
-                manager.createMk2Item(0, manager.defaultRadius()), manager.createTransformerItem());
+                manager.createMk2Item(0, manager.defaultRadius()), manager.createTransformerItem(),
+                panels.createItem("ancient"), panels.createItem("orange"));
     }
 
     /**
-     * API for Aethieus Core's recipes (looked up by name): which of this plugin's items this is -
-     * "generator", "generator_mk2", "transformer" - or null.
+     * API for Aetherius Core's recipes (looked up by name): which of this plugin's items this is -
+     * "generator", "generator_mk2", "transformer", "ancient_control_panel", "orange_control_panel" - or null.
+     * ("blue_control_panel", its old name, is still accepted by customItem.)
      */
     public String customItemId(org.bukkit.inventory.ItemStack item) {
         if (manager == null || item == null) return null;
         if (manager.isMk2Item(item)) return "generator_mk2";
         if (manager.isGeneratorItem(item)) return "generator";
         if (manager.isTransformerItem(item)) return "transformer";
+        String color = panels.colorOf(item);
+        if (color != null) return color + "_control_panel";
         return null;
     }
 
     /**
-     * API for Aethieus Core's recipes: makes one of this plugin's items. The ingredients are the crafting
+     * API for Aetherius Core's recipes: makes one of this plugin's items. The ingredients are the crafting
      * grid (may be empty): a Mk2 made from a Mk1 keeps the Mk1's fuel and zone radius.
      */
     public org.bukkit.inventory.ItemStack customItem(String id, java.util.List<org.bukkit.inventory.ItemStack> ingredients) {
@@ -70,16 +80,21 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
             case "generator" -> manager.createItem(fuel, radius);
             case "generator_mk2" -> manager.createMk2Item(fuel, radius);
             case "transformer" -> manager.createTransformerItem();
+            case "ancient_control_panel", "blue_control_panel" -> panels.createItem("ancient");
+            case "orange_control_panel" -> panels.createItem("orange");
             default -> null;
         };
     }
 
     /**
-     * API for Aethieus Core (looked up by name, no compile dependency): generators and transformers get the
-     * "generator" / "transformer" models from the Aethieus resource pack drawn over them.
+     * API for Aetherius Core (looked up by name, no compile dependency): generators and transformers get the
+     * "generator" / "transformer" models from the Aetherius resource pack drawn over them.
      */
     public java.util.Map<org.bukkit.Location, String> blockSkins() {
-        return manager == null ? java.util.Map.of() : manager.blockSkins();
+        if (manager == null) return java.util.Map.of();
+        java.util.Map<org.bukkit.Location, String> out = manager.blockSkins();
+        out.putAll(panels.blockSkins());
+        return out;
     }
 
     /**
@@ -198,6 +213,26 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
         reloadConfig();
     }
 
+    /** Adds the control panel settings to a config.yml written by an older version (keeps its comments). */
+    private void migrateControlPanelConfig() {
+        if (getConfig().isSet("control-panel")) return;
+        java.io.File f = new java.io.File(getDataFolder(), "config.yml");
+        if (!f.isFile()) return;
+        String nl = System.lineSeparator();
+        try (java.io.FileWriter w = new java.io.FileWriter(f, true)) {
+            w.write(nl + "# --- Added automatically by a RedstoneGenerator update ---" + nl);
+            w.write("control-panel:" + nl);
+            w.write("  # how far (in blocks, a cube) the things linked to a control panel may be from it" + nl);
+            w.write("  range: 32" + nl);
+            w.write("  # how many things one switch of a control panel (15 per panel) can switch" + nl);
+            w.write("  max-links: 32" + nl);
+        } catch (java.io.IOException ex) {
+            getLogger().log(java.util.logging.Level.WARNING, "Could not add the control panel settings to config.yml", ex);
+            return;
+        }
+        reloadConfig();
+    }
+
     /** Adds the transformer settings to a config.yml written by an older version (keeps its comments). */
     private void migrateTransformerConfig() {
         if (getConfig().isSet("transformer")) return;
@@ -218,16 +253,19 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        if (panels != null) { panels.shutdown(); panels.save(); }
         if (manager != null) manager.shutdown();
     }
 
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
         if (args.length >= 1 && args[0].equalsIgnoreCase("give")) {
-            // /rgen give [player], /rgen give transformer [player] or /rgen give mk2 [player]
-            boolean transformer = args.length >= 2 && args[1].equalsIgnoreCase("transformer");
-            boolean mk2 = args.length >= 2 && args[1].equalsIgnoreCase("mk2");
-            int playerArg = transformer || mk2 ? 2 : 1;
+            // /rgen give [mk1|mk2|transformer|ancient_panel|orange_panel] [player] (blue_panel = old name of ancient_panel)
+            String what = args.length >= 2 ? args[1].toLowerCase(java.util.Locale.ROOT) : "mk1";
+            if (what.equals("blue_panel")) what = "ancient_panel";
+            boolean named = java.util.List.of("mk1", "mk2", "transformer", "ancient_panel", "orange_panel").contains(what);
+            if (!named) what = "mk1";
+            int playerArg = named ? 2 : 1;
             Player target = args.length > playerArg
                     ? Bukkit.getPlayerExact(args[playerArg])
                     : (sender instanceof Player p ? p : null);
@@ -235,18 +273,35 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
                 sender.sendMessage(Component.text("Specify an online player.", NamedTextColor.RED));
                 return true;
             }
-            target.getInventory()
-                    .addItem(transformer ? manager.createTransformerItem()
-                            : mk2 ? manager.createMk2Item(0, manager.defaultRadius())
-                            : manager.createItem(0, manager.defaultRadius()))
-                    .values()
+            org.bukkit.inventory.ItemStack item = switch (what) {
+                case "mk2" -> manager.createMk2Item(0, manager.defaultRadius());
+                case "transformer" -> manager.createTransformerItem();
+                case "ancient_panel" -> panels.createItem("ancient");
+                case "orange_panel" -> panels.createItem("orange");
+                default -> manager.createItem(0, manager.defaultRadius());
+            };
+            String name = switch (what) {
+                case "mk2" -> "Redstone Generator Mk2";
+                case "transformer" -> "Generator Transformer";
+                case "ancient_panel" -> ControlPanels.title("ancient");
+                case "orange_panel" -> ControlPanels.title("orange");
+                default -> "Redstone Generator Mk1";
+            };
+            target.getInventory().addItem(item).values()
                     .forEach(left -> target.getWorld().dropItemNaturally(target.getLocation(), left));
-            sender.sendMessage(Component.text("Gave a " + (transformer ? "Generator Transformer"
-                    : mk2 ? "Redstone Generator Mk2" : "Redstone Generator")
-                    + " to " + target.getName(), NamedTextColor.GREEN));
+            sender.sendMessage(Component.text("Gave a " + name + " to " + target.getName(), NamedTextColor.GREEN));
             return true;
         }
-        sender.sendMessage(Component.text("Usage: /" + label + " give [transformer|mk2] [player]", NamedTextColor.YELLOW));
+        sender.sendMessage(Component.text("Usage: /" + label + " give [mk1|mk2|transformer|ancient_panel|orange_panel] [player]",
+                NamedTextColor.YELLOW));
         return true;
+    }
+
+    @Override
+    public java.util.List<String> onTabComplete(CommandSender sender, Command cmd, String label, String[] args) {
+        if (args.length == 1) return java.util.List.of("give");
+        if (args.length == 2 && args[0].equalsIgnoreCase("give"))
+            return java.util.List.of("mk1", "mk2", "transformer", "ancient_panel", "orange_panel");
+        return null;
     }
 }

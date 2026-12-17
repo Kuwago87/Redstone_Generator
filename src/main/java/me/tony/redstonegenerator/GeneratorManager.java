@@ -44,6 +44,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -227,13 +228,15 @@ public final class GeneratorManager {
     public double linkLoad() { return Math.max(0.0, plugin.getConfig().getDouble("energy.per-link", 0.1)); }
     public int maxPerSlot() { return Math.max(1, Math.min(64, plugin.getConfig().getInt("tank.max-per-slot", 64))); }
     // resource pack skin for the generator window (a glyph in a custom font, shown as the window title)
-    /** On when gui.skin.enabled is true and Aethieus Core sends players the resource pack. */
-    public boolean skinEnabled() { return plugin.getConfig().getBoolean("gui.skin.enabled", true) && AethieusCore.packActive(); }
+    /** On when gui.skin.enabled is true and Aetherius Core sends players the resource pack. */
+    public boolean skinEnabled() { return plugin.getConfig().getBoolean("gui.skin.enabled", true) && AetheriusCore.packActive(); }
     public String skinFont() { return plugin.getConfig().getString("gui.skin.font", "redstonegenerator:gui"); }
     public String skinGlyph() { return plugin.getConfig().getString("gui.skin.glyph", "\uE000"); }
     /** The transformer window's background glyph (same font as the generator's). */
     public String transformerGlyph() { return plugin.getConfig().getString("gui.skin.transformer-glyph", "\uE001"); }
     /** Item model for the energy info slot - a blank model from the pack so only the tooltip shows ("" = amethyst icon). */
+    /** Glyph of the control panel's window art (redstonegenerator:gui font). */
+    public String panelGlyph() { return plugin.getConfig().getString("gui.skin.panel-glyph", "\uE002"); }
     public String infoModel() { return plugin.getConfig().getString("gui.skin.info-model", "redstonegenerator:blank"); }
     public boolean skinShowName() { return plugin.getConfig().getBoolean("gui.skin.show-name", true); }
     /** How many pixels to step back after the skin glyph so the name starts where a normal title would. */
@@ -302,7 +305,7 @@ public final class GeneratorManager {
                     text("Sits on a sticky piston: up while off, down while running", NamedTextColor.GRAY),
                     text("Needs 3 blocks of height", NamedTextColor.DARK_GRAY)));
         } else {
-            meta.displayName(text("Redstone Generator", NamedTextColor.RED));
+            meta.displayName(text("Redstone Generator Mk1", NamedTextColor.RED));
             meta.lore(List.of(
                     text("Right-click to open the control panel", NamedTextColor.GRAY),
                     text("Fuel: amethyst shards, buds and clusters", NamedTextColor.LIGHT_PURPLE)));
@@ -318,9 +321,9 @@ public final class GeneratorManager {
         return item;
     }
 
-    /** With Aethieus Core: the item shows the same model as the skinned block. */
+    /** With Aetherius Core: the item shows the same model as the skinned block. */
     private static void skin(ItemMeta meta, String id) {
-        org.bukkit.NamespacedKey model = AethieusCore.skinModel(id);
+        org.bukkit.NamespacedKey model = AetheriusCore.skinModel(id);
         if (model != null) meta.setItemModel(model);
     }
 
@@ -1076,6 +1079,39 @@ public final class GeneratorManager {
         return (int) Math.floor((s.fuel() + tankSeconds(s.id()) - drainCarry.getOrDefault(s.id(), 0.0)) / load);
     }
 
+    /**
+     * A contraption (continuous link) as a control panel sees it: true if a generator powers it right now,
+     * false if it's linked but off, null if no generator has it as a continuous link.
+     */
+    public Boolean contraptionOn(Block target) {
+        World w = target.getWorld();
+        BlockPos pos = BlockPos.of(normalize(target));
+        boolean found = false;
+        for (Map.Entry<Location, State> en : generators.entrySet()) {
+            if (!w.equals(en.getKey().getWorld()) || !en.getValue().links().contains(pos)) continue;
+            found = true;
+            if (running(en.getKey(), en.getValue()) && gateOpen(w, en.getValue(), pos)) return true;
+        }
+        return found ? false : null;
+    }
+
+    /** The generators that have this block as a continuous link (their ids). */
+    public List<Integer> linkedBy(Block target) {
+        World w = target.getWorld();
+        BlockPos pos = BlockPos.of(normalize(target));
+        List<Integer> ids = new ArrayList<>();
+        for (Map.Entry<Location, State> en : generators.entrySet()) {
+            if (w.equals(en.getKey().getWorld()) && en.getValue().links().contains(pos)) ids.add(en.getValue().id());
+        }
+        java.util.Collections.sort(ids);
+        return ids;
+    }
+
+    /** "Mk1" or "Mk2". */
+    public String markOf(State s) {
+        return isMk2(s) ? "Mk2" : "Mk1";
+    }
+
     private boolean running(Location loc, State s) {
         World w = loc.getWorld();
         return w != null && s.active() && w.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4) && hasEnergy(loc, s);
@@ -1355,16 +1391,18 @@ public final class GeneratorManager {
                 && Math.abs(p.z() - gen.getZ()) <= radius;
     }
 
-    /** Every generator and transformer block and its skin id, for Aethieus Core's block skins. */
+    /** Every generator and transformer block and its skin id, for Aetherius Core's block skins. */
     public Map<Location, String> blockSkins() {
         Map<Location, String> out = new HashMap<>();
         for (Map.Entry<Location, State> e : generators.entrySet()) {
             Location l = e.getKey();
+            // the running texture while it's on with energy left, the off texture otherwise
+            String on = running(l, e.getValue()) ? "_on" : "";
             if (!isMk2(e.getValue())) {
-                out.put(l.clone(), "generator");
+                out.put(l.clone(), "generator" + on);
                 continue;
             }
-            out.put(l.clone(), "generator_mk2");
+            out.put(l.clone(), "generator_mk2" + on);
             if (l.getWorld() == null || !l.isChunkLoaded()) continue;
             Block piston = liftPiston(l.getBlock()); // its lift: one piston, or base + head while extended
             if (piston == null) continue;
@@ -1684,7 +1722,49 @@ public final class GeneratorManager {
         return out;
     }
 
+    // ---------- control panels ----------
+    /** Control panel switches that own a contraption: true/false = that switch's state, null = no panel owns it. */
+    private BiFunction<World, BlockPos, Boolean> panelGate = (w, p) -> null;
+
+    public void setPanelGate(BiFunction<World, BlockPos, Boolean> gate) {
+        this.panelGate = gate == null ? (w, p) -> null : gate;
+    }
+
+    /** The generator that has this block as a continuous link (null if none). */
+    public Block generatorLinking(Block target) {
+        return findGeneratorLinking(normalize(target));
+    }
+
+    /** Puts a contraption in the state its generators and controls want right now (after a panel switch flips). */
+    public void reapply(Block target) {
+        World w = target.getWorld();
+        BlockPos pos = BlockPos.of(normalize(target));
+        for (Map.Entry<Location, State> en : generators.entrySet()) {
+            if (w.equals(en.getKey().getWorld()) && en.getValue().links().contains(pos)) applyTarget(w, en.getValue(), pos, false);
+        }
+    }
+
+    /** True if the generator is switched on and has energy (its chunk loaded). */
+    public boolean isRunning(Location gen) {
+        State s = generators.get(gen);
+        return s != null && running(gen, s);
+    }
+
+    /** The generators on a transformer, as blocks (only those that still exist). */
+    public List<Location> membersOf(Location transformer) {
+        Transformer t = transformers.get(transformer);
+        List<Location> out = new ArrayList<>();
+        if (t == null) return out;
+        for (int id : t.members()) {
+            Location l = locationOf(id);
+            if (l != null) out.add(l);
+        }
+        return out;
+    }
+
     private boolean gateOpen(World w, State s, BlockPos target) {
+        Boolean panel = panelGate.apply(w, target);
+        if (panel != null) return panel; // a control panel switch owns it
         Set<BlockPos> controls = s.gates().get(target);
         if (controls == null || controls.isEmpty()) {
             Location tl = new Location(w, target.x(), target.y(), target.z());
@@ -1926,7 +2006,7 @@ public final class GeneratorManager {
         labels.put(p.getUniqueId(), list);
     }
 
-    private TextDisplay spawnLabel(Player viewer, World w, double x, double y, double z, Component text) {
+    TextDisplay spawnLabel(Player viewer, World w, double x, double y, double z, Component text) {
         TextDisplay td = w.spawn(new Location(w, x, y, z), TextDisplay.class, d -> {
             d.setVisibleByDefault(false); // nobody sees it until we show it to the editing player
             d.setPersistent(false);
