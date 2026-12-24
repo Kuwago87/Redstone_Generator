@@ -23,7 +23,9 @@ import org.bukkit.event.block.BlockPistonExtendEvent;
 import org.bukkit.event.block.BlockPistonRetractEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.BlockRedstoneEvent;
+import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.inventory.PrepareItemCraftEvent;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
@@ -47,18 +49,43 @@ public final class GeneratorListener implements Listener {
             manager.registerTransformer(e.getBlockPlaced());
             return;
         }
-        if (!manager.isGeneratorItem(e.getItemInHand())) return;
-        if (manager.isMk2Item(e.getItemInHand())) { // a sticky piston with the generator on top, as one item
+        if (manager.isCoreItem(e.getItemInHand())) {
             Block at = e.getBlockPlaced();
-            if (!manager.mk2Fits(at)) {
+            ItemStack item = e.getItemInHand().asOne();
+            Player p = e.getPlayer();
+            // just after the event, once it's sure that the block was really placed
+            org.bukkit.Bukkit.getScheduler().runTask(manager.plugin(), () -> {
+                if (at.getType() != GeneratorManager.BLOCK || manager.isPlacedZpm(at)) return;
+                Block station = manager.placeCore(at, item);
+                if (station == null) {
+                    p.sendActionBar(Component.text("A ZPM powers nothing on its own: place it on an Ancient ZPM Power Station.",
+                            NamedTextColor.GOLD));
+                    return;
+                }
+                boolean on = manager.isRunning(station.getLocation());
+                p.sendActionBar(Component.text(on ? "ZPM connected. The station is running." : "ZPM connected, but it's depleted.",
+                        on ? NamedTextColor.GREEN : NamedTextColor.RED));
+                at.getWorld().playSound(at.getLocation(), on ? Sound.BLOCK_BEACON_ACTIVATE : Sound.BLOCK_BEACON_DEACTIVATE, 1f, 1.2f);
+            });
+            return;
+        }
+        if (!manager.isGeneratorItem(e.getItemInHand())) return;
+        if (manager.isZpmItem(e.getItemInHand())) { // becomes a sticky piston
+            Block at = e.getBlockPlaced();
+            if (manager.isOldStationItem(e.getItemInHand()) && !manager.zpmFits(at)) { // it comes with a ZPM
                 e.setCancelled(true);
-                e.getPlayer().sendActionBar(Component.text("The Mk2 needs a free block above it.", NamedTextColor.RED));
+                e.getPlayer().sendActionBar(Component.text("The Ancient ZPM Power Station needs a free block above it.",
+                        NamedTextColor.RED));
                 return;
             }
             ItemStack item = e.getItemInHand().asOne();
-            // the world applies the placed block after this event, so build the Mk2 just after
+            Player p = e.getPlayer();
+            // the world applies the placed block after this event, so build the station just after
             org.bukkit.Bukkit.getScheduler().runTask(manager.plugin(), () -> {
-                if (at.getType() == GeneratorManager.BLOCK && !manager.isGenerator(at)) manager.placeMk2(at, item);
+                if (at.getType() != GeneratorManager.BLOCK || manager.isGenerator(at)) return;
+                manager.placeStation(at, item);
+                if (!manager.hasZpm(manager.read(at)))
+                    p.sendActionBar(Component.text("Now place a ZPM on top of the piston.", NamedTextColor.GOLD));
             });
             return;
         }
@@ -80,11 +107,22 @@ public final class GeneratorListener implements Listener {
                     NamedTextColor.RED));
             return;
         }
-        Block lifted = manager.mk2OfLift(b);
-        if (lifted != null) { // breaking a Mk2's piston (or its head) takes the whole Mk2
+        Block station = manager.stationOf(b);
+        if ((station != null || manager.isPlacedZpm(b)) && !p.hasPermission("redstonegenerator.use")) {
             e.setCancelled(true);
-            ItemStack item = manager.dismantle(lifted);
-            lifted.setType(Material.AIR);
+            p.sendMessage(Component.text("You can't use this.", NamedTextColor.RED));
+            return;
+        }
+        if (manager.isPlacedZpm(b)) { // unplugs it: the station stays, the ZPM keeps its charge
+            ItemStack item = manager.takeCore(b);
+            e.setDropItems(false);
+            if (p.getGameMode() != GameMode.CREATIVE)
+                b.getWorld().dropItemNaturally(b.getLocation().add(0.5, 0.5, 0.5), item);
+            return;
+        }
+        if (station != null) { // breaking a station's piston (or its head) takes all of it, the ZPM drops too
+            e.setCancelled(true);
+            ItemStack item = manager.dismantle(station);
             if (p.getGameMode() != GameMode.CREATIVE)
                 b.getWorld().dropItemNaturally(b.getLocation().add(0.5, 0.5, 0.5), item);
             return;
@@ -98,7 +136,7 @@ public final class GeneratorListener implements Listener {
             return;
         }
         if (!manager.isGenerator(b)) return;
-        ItemStack item = manager.dismantle(b); // also drops the fuel in the tank (and removes a Mk2's lift)
+        ItemStack item = manager.dismantle(b); // also drops the fuel in the tank
         if (p.getGameMode() != GameMode.CREATIVE) {
             e.setDropItems(false);
             b.getWorld().dropItemNaturally(b.getLocation().add(0.5, 0.5, 0.5), item);
@@ -127,9 +165,25 @@ public final class GeneratorListener implements Listener {
             p.openInventory(new TransformerGui(b.getLocation(), manager).getInventory());
             return;
         }
-        if (b == null || !manager.isGenerator(b)) return;
+        if (b == null) return;
+        Block station = manager.stationOf(b);
+        if (station != null || manager.isPlacedZpm(b)) {
+            onZpmClick(e, p, b, station);
+            return;
+        }
+        if (!manager.isGenerator(b)) return;
 
-        boolean holding = !p.getInventory().getItemInMainHand().getType().isAir();
+        Material inHand = p.getInventory().getItemInMainHand().getType();
+        if (GeneratorManager.isPrototypeMaterial(b.getType())
+                && (inHand == Material.HONEYCOMB || inHand.name().endsWith("_AXE"))) {
+            e.setCancelled(true); // no scraping or waxing: a prototype's copper shows its wear
+            if (e.getHand() == EquipmentSlot.HAND) {
+                p.sendActionBar(Component.text("Prototypes are repaired by crafting: the prototype + 2 copper ingots, "
+                        + "a honeycomb and an amethyst shard.", NamedTextColor.GOLD));
+            }
+            return;
+        }
+        boolean holding = !inHand.isAir();
         if (p.isSneaking() && holding) return; // let the player place blocks against it
 
         e.setCancelled(true);
@@ -141,7 +195,7 @@ public final class GeneratorListener implements Listener {
         }
 
         if (p.isSneaking()) { // quick pick-up (breaking it normally works too). Links are not kept.
-            ItemStack item = manager.dismantle(b); // drops the fuel in the tank (and removes a Mk2's lift)
+            ItemStack item = manager.dismantle(b); // drops the fuel in the tank
             b.setType(Material.AIR);
             p.getInventory().addItem(item)
                     .values().forEach(left -> p.getWorld().dropItemNaturally(p.getLocation(), left));
@@ -150,6 +204,47 @@ public final class GeneratorListener implements Listener {
 
         manager.pruneStale(b);
         p.openInventory(new GeneratorGui(b.getLocation(), manager.read(b), manager).getInventory());
+    }
+
+    /** Right-click on a station (its piston, piston head or ZPM) or on a ZPM that isn't in a station (station = null). */
+    private void onZpmClick(PlayerInteractEvent e, Player p, Block b, Block station) {
+        if (e.useInteractedBlock() == Event.Result.DENY) return; // protected land
+        ItemStack hand = p.getInventory().getItemInMainHand();
+        boolean holding = !hand.getType().isAir();
+        if (p.isSneaking() && holding) return; // let the player place blocks against it
+        if (station != null && manager.isCoreItem(hand) && !manager.isPlacedZpm(b)
+                && e.getBlockFace() == BlockFace.UP && !manager.hasZpm(manager.read(station))) return; // plugging a ZPM in
+        if (station == null && holding) return;
+        e.setCancelled(true);
+        if (e.getHand() != EquipmentSlot.HAND) return;
+        if (!p.hasPermission("redstonegenerator.use")) {
+            p.sendMessage(Component.text("You can't use this.", NamedTextColor.RED));
+            return;
+        }
+        if (p.isSneaking()) { // quick pick-up: just the ZPM, or the whole station. As a real break, so land protection counts
+            p.breakBlock(b);
+            return;
+        }
+        if (station == null) {
+            p.sendActionBar(Component.text("ZPM - " + manager.chargeText(manager.chargeOf(b)) + ". Place it on an Ancient ZPM "
+                    + "Power Station or put it in a Gate's DHD.", NamedTextColor.GOLD));
+            return;
+        }
+        manager.giveRefund(p, manager.read(station));
+        manager.pruneStale(station);
+        p.openInventory(new GeneratorGui(station.getLocation(), manager.read(station), manager).getInventory());
+    }
+
+    /** ZPMs are rare loot: a small chance in the chests of the ancient cities (zpm.loot in config.yml). */
+    @EventHandler(ignoreCancelled = true)
+    public void onLoot(org.bukkit.event.world.LootGenerateEvent e) {
+        org.bukkit.configuration.file.FileConfiguration c = manager.plugin().getConfig();
+        if (!c.getBoolean("zpm.loot.enabled", true) || e.isPlugin()) return;
+        if (!c.getStringList("zpm.loot.tables").contains(e.getLootTable().getKey().toString())) return;
+        if (Math.random() * 100 >= c.getDouble("zpm.loot.chance-percent", 3.0)) return;
+        java.util.List<ItemStack> loot = new java.util.ArrayList<>(e.getLoot());
+        loot.add(manager.createCore(manager.maxCharge()));
+        e.setLoot(loot);
     }
 
     /** Left-click in edit mode: link/unlink the clicked block, or finish if it's the generator. */
@@ -170,8 +265,8 @@ public final class GeneratorListener implements Listener {
             p.sendActionBar(Component.text("The generator is gone, edit mode ended.", NamedTextColor.RED));
             return;
         }
-        Block clicked = e.getClickedBlock();
-        if (clicked == null) return;
+        if (e.getClickedBlock() == null) return;
+        Block clicked = manager.generatorPart(e.getClickedBlock()); // any part of a station counts as the station
 
         if (clicked.equals(gen)) {
             manager.stopEditing(p);
@@ -226,6 +321,11 @@ public final class GeneratorListener implements Listener {
             return;
         }
 
+        String refusal = manager.linkRefusal(gen, target, pulse);
+        if (refusal != null) {
+            p.sendActionBar(Component.text(refusal, NamedTextColor.RED));
+            return;
+        }
         boolean linked = manager.toggleLink(gen, target, pulse);
         manager.refreshLabels(p, gen);
         GeneratorManager.State after = manager.read(gen);
@@ -245,8 +345,8 @@ public final class GeneratorListener implements Listener {
             p.sendActionBar(Component.text("The transformer is gone, linking ended.", NamedTextColor.RED));
             return;
         }
-        Block clicked = e.getClickedBlock();
-        if (clicked == null) return;
+        if (e.getClickedBlock() == null) return;
+        Block clicked = manager.generatorPart(e.getClickedBlock()); // any part of a station counts as the station
         if (clicked.equals(transformer)) {
             manager.stopEditing(p);
             p.sendActionBar(Component.text("Finished linking.", NamedTextColor.GREEN));
@@ -266,6 +366,7 @@ public final class GeneratorListener implements Listener {
             case OTHER_TRANSFORMER -> "That generator is linked to another transformer. Unlink it there first.";
             case OUT_OF_RANGE -> "Too far: generators must be within " + manager.transformerRange()
                     + " blocks of the transformer.";
+            case NOT_ALLOWED -> "The " + manager.titleOf(manager.read(clicked)) + " can't be linked to a transformer. Upgrade it to a Mk1.";
         };
         boolean good = r == GeneratorManager.TransformerLink.LINKED || r == GeneratorManager.TransformerLink.UNLINKED;
         p.sendActionBar(Component.text(msg, r == GeneratorManager.TransformerLink.LINKED ? NamedTextColor.GREEN
@@ -423,7 +524,7 @@ public final class GeneratorListener implements Listener {
                 Block gb = gl.getBlock();
                 GeneratorManager.State s = manager.read(gb);
                 if (!s.active() && !manager.hasEnergy(gl, s)) {
-                    p.sendActionBar(Component.text("Generator #" + id + " has no fuel.", NamedTextColor.RED));
+                    p.sendActionBar(Component.text("Generator #" + id + ": " + manager.noFuelMessage(s), NamedTextColor.RED));
                     return;
                 }
                 manager.setActive(gb, !s.active());
@@ -444,12 +545,15 @@ public final class GeneratorListener implements Listener {
         if (inTop || click.isShiftClick() || click == ClickType.DOUBLE_CLICK) e.setCancelled(true);
 
         Block b = gui.location().getBlock();
-        if (!manager.isGenerator(b)) { p.closeInventory(); return; }
-        GeneratorManager.State s = manager.read(b);
+        GeneratorManager.State s = gui.hosted() ? manager.hostedAt(gui.location())
+                : manager.isGenerator(b) ? manager.read(b) : null;
+        if (s == null) { p.closeInventory(); return; }
 
         if (inTop) {
+            if (gui.hosted() && raw > GeneratorGui.TANK_LAST) return; // only a tank in here, no buttons
             if (raw >= GeneratorGui.TANK_FIRST && raw <= GeneratorGui.TANK_LAST) {
-                int slot = raw - GeneratorGui.TANK_FIRST;
+                int slot = GeneratorGui.tankIndex(raw, manager.tankSlots(s.id()));
+                if (slot < 0) return; // a station has no tank, or it's a locked slot beside a prototype's tank
                 if (click.isShiftClick()) {
                     manager.quickTake(p, s.id(), slot);
                 } else if (click == ClickType.LEFT || click == ClickType.RIGHT) {
@@ -466,21 +570,30 @@ public final class GeneratorListener implements Listener {
                     }
                 }
             } else if (raw == GeneratorGui.SLOT_POWER) {
-                if (!s.active() && !manager.hasEnergy(b.getLocation(), s)) {
-                    p.sendMessage(Component.text("No fuel. Put amethyst in the tank first.", NamedTextColor.RED));
+                if (!s.active() && manager.burntOut(s)) {
+                    p.sendMessage(Component.text("This prototype is burnt out. Break it and repair it by crafting "
+                            + "(2 copper ingots, a honeycomb, an amethyst shard), or upgrade it to a Mk1.", NamedTextColor.RED));
+                } else if (!s.active() && !manager.hasEnergy(b.getLocation(), s)) {
+                    p.sendMessage(Component.text(manager.noFuelMessage(s), NamedTextColor.RED));
                 } else {
                     manager.setActive(b, !s.active());
                     p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 1f, 1f);
                 }
             } else if (raw == GeneratorGui.SLOT_RADIUS) {
-                int delta = click.isLeftClick() ? 1 : click.isRightClick() ? -1 : 0;
-                int r = Math.max(manager.minRadius(), Math.min(manager.maxRadius(), s.radius() + delta));
+                int step = click.isShiftClick() ? 10 : 1;
+                int delta = click.isLeftClick() ? step : click.isRightClick() ? -step : 0;
+                int r = Math.max(manager.minRadius(), Math.min(manager.maxRadius(s), s.radius() + delta));
                 if (r != s.radius()) manager.setRadius(b, r);
             } else if (raw == GeneratorGui.SLOT_EDIT_CONT || raw == GeneratorGui.SLOT_EDIT_PULSE
                     || raw == GeneratorGui.SLOT_EDIT_CONTROL) {
                 GeneratorManager.Mode mode = raw == GeneratorGui.SLOT_EDIT_PULSE ? GeneratorManager.Mode.PULSE
                         : raw == GeneratorGui.SLOT_EDIT_CONTROL ? GeneratorManager.Mode.CONTROL
                         : GeneratorManager.Mode.CONTINUOUS;
+                if (mode == GeneratorManager.Mode.PULSE && !manager.limits(s).pulseLinks()) {
+                    p.sendActionBar(Component.text("The " + manager.titleOf(s) + " can't pulse-link. Upgrade it to a Mk1.",
+                            NamedTextColor.RED));
+                    return;
+                }
                 p.closeInventory();
                 manager.startEditing(p, b, mode);
                 String msg = switch (mode) {
@@ -507,7 +620,7 @@ public final class GeneratorListener implements Listener {
             }
         }
 
-        gui.refresh(manager.read(b), manager);
+        gui.refresh(gui.hosted() ? manager.hostedAt(gui.location()) : manager.read(b), manager);
     }
 
     @EventHandler
@@ -522,7 +635,7 @@ public final class GeneratorListener implements Listener {
     // ---------- explosions can't break generators, transformers or the hidden redstone blocks ----------
     private boolean protectedBlock(Block b) {
         return manager.isGenerator(b) || manager.isTransformer(b) || manager.isManagedSpot(b)
-                || manager.mk2OfLift(b) != null;
+                || manager.isPlacedZpm(b) || manager.stationOf(b) != null;
     }
 
     // ---------- pistons move generators and transformers (data and all), never the hidden redstone blocks ----------
@@ -550,6 +663,30 @@ public final class GeneratorListener implements Listener {
         if (e.getBlock().getBlockData() instanceof Directional d) {
             BlockFace pull = d.getFacing().getOppositeFace();
             manager.pistonMoved(e.getBlocks(), pull);
+        }
+    }
+
+    /** Nothing changes a generator block behind the plugin's back (axe scraping, lightning, endermen...). */
+    @EventHandler(ignoreCancelled = true)
+    public void onChangeBlock(EntityChangeBlockEvent e) {
+        if (protectedBlock(e.getBlock())) e.setCancelled(true);
+    }
+
+    /**
+     * Generators and transformers are only ingredients in their own recipes (Aetherius Core's or this
+     * plugin's): a generator is still a netherite / copper block to vanilla crafting, and must not be broken
+     * down into ingots.
+     */
+    @EventHandler
+    public void onCraftGuard(PrepareItemCraftEvent e) {
+        if (!(e.getRecipe() instanceof org.bukkit.Keyed keyed)) return;
+        String ns = keyed.getKey().getNamespace();
+        if (ns.equals("aetheriuscore") || ns.equals("aethieuscore") || ns.equals("redstonegenerator")) return;
+        for (ItemStack st : e.getInventory().getMatrix()) {
+            if (st != null && (manager.isGeneratorItem(st) || manager.isCoreItem(st) || manager.isTransformerItem(st))) {
+                e.getInventory().setResult(null);
+                return;
+            }
         }
     }
 

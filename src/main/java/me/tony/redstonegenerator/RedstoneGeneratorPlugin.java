@@ -18,8 +18,9 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
         saveDefaultConfig();
         migrateEnergyConfig();
         migrateTransformerConfig();
-        migrateMk2Config();
+        migrateTiersConfig();
         migrateControlPanelConfig();
+        migrateZpmConfig();
         manager = new GeneratorManager(this);
         manager.load();
         getServer().getPluginManager().registerEvents(new GeneratorListener(manager), this);
@@ -40,20 +41,33 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
     /** API for the CustomBlocks menu (looked up by name): the Redstone Generator and the Generator Transformer. */
     public java.util.List<org.bukkit.inventory.ItemStack> customItems(Player viewer) {
         if (manager == null) return java.util.List.of();
-        return java.util.List.of(manager.createItem(0, manager.defaultRadius()),
-                manager.createMk2Item(0, manager.defaultRadius()), manager.createTransformerItem(),
+        int r = manager.defaultRadius();
+        return java.util.List.of(
+                manager.createTierItem(GeneratorManager.Tier.PROTOTYPE, 0, r, 0, 0),
+                manager.createItem(0, r),
+                manager.createTierItem(GeneratorManager.Tier.MK2, 0, r, 0, 0),
+                manager.createZpmItem(r), manager.createCore(manager.maxCharge()),
+                manager.createTransformerItem(),
                 panels.createItem("ancient"), panels.createItem("orange"));
     }
 
     /**
      * API for Aetherius Core's recipes (looked up by name): which of this plugin's items this is -
-     * "generator", "generator_mk2", "transformer", "ancient_control_panel", "orange_control_panel" - or null.
+     * "prototype_generator", "generator" (Mk1), "generator_mk2", "zpm_station", "zpm", "transformer",
+     * "ancient_control_panel", "orange_control_panel" - or null.
      * ("blue_control_panel", its old name, is still accepted by customItem.)
      */
     public String customItemId(org.bukkit.inventory.ItemStack item) {
         if (manager == null || item == null) return null;
-        if (manager.isMk2Item(item)) return "generator_mk2";
-        if (manager.isGeneratorItem(item)) return "generator";
+        if (manager.isCoreItem(item)) return "zpm";
+        if (manager.isZpmItem(item)) return "zpm_station";
+        if (manager.isGeneratorItem(item)) {
+            return switch (manager.itemTier(item)) {
+                case PROTOTYPE -> "prototype_generator";
+                case MK2 -> "generator_mk2";
+                default -> "generator";
+            };
+        }
         if (manager.isTransformerItem(item)) return "transformer";
         String color = panels.colorOf(item);
         if (color != null) return color + "_control_panel";
@@ -62,14 +76,18 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
 
     /**
      * API for Aetherius Core's recipes: makes one of this plugin's items. The ingredients are the crafting
-     * grid (may be empty): a Mk2 made from a Mk1 keeps the Mk1's fuel and zone radius.
+     * grid (may be empty): an upgrade keeps the generator's fuel and zone radius (its new tier's limit
+     * permitting), and "prototype_generator" made from a prototype is a repair: one wear stage less, or null
+     * if it isn't worn.
      */
     public org.bukkit.inventory.ItemStack customItem(String id, java.util.List<org.bukkit.inventory.ItemStack> ingredients) {
         if (manager == null || id == null) return null;
         int fuel = 0, radius = manager.defaultRadius();
+        org.bukkit.inventory.ItemStack proto = null;
         if (ingredients != null) {
             for (org.bukkit.inventory.ItemStack in : ingredients) {
                 if (manager.isGeneratorItem(in)) {
+                    if (manager.isPrototypeItem(in)) proto = in;
                     fuel = manager.itemFuel(in);
                     radius = manager.itemRadius(in);
                     break;
@@ -77,8 +95,12 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
             }
         }
         return switch (id) {
+            case "prototype_generator" -> proto != null ? manager.repairedPrototype(proto)
+                    : manager.createTierItem(GeneratorManager.Tier.PROTOTYPE, 0, manager.defaultRadius(), 0, 0);
             case "generator" -> manager.createItem(fuel, radius);
-            case "generator_mk2" -> manager.createMk2Item(fuel, radius);
+            case "generator_mk2" -> manager.createTierItem(GeneratorManager.Tier.MK2, fuel, radius, 0, 0);
+            case "zpm_station" -> manager.createZpmItem(radius);
+            case "zpm" -> manager.createCore(manager.maxCharge());
             case "transformer" -> manager.createTransformerItem();
             case "ancient_control_panel", "blue_control_panel" -> panels.createItem("ancient");
             case "orange_control_panel" -> panels.createItem("orange");
@@ -172,6 +194,60 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
         return manager != null && manager.drawEnergy(world, minX, minY, minZ, maxX, maxY, maxZ, amount, linkMatch);
     }
 
+    /**
+     * API for other plugins (The Gate calls this by name): energy left in the ZPM that powers something in this
+     * box (inside its own block, or on a station covering it), -1 if no ZPM does. A ZPM dials any gate.
+     */
+    public int zpmEnergy(org.bukkit.World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                         java.util.function.Predicate<org.bukkit.block.Block> linkMatch) {
+        return manager == null ? -1 : manager.zpmEnergy(world, minX, minY, minZ, maxX, maxY, maxZ, linkMatch);
+    }
+
+    /** Same, takes a one-time amount of energy from that ZPM. False (nothing taken) if it hasn't got that much. */
+    public boolean drawZpmEnergy(org.bukkit.World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                                 int amount, java.util.function.Predicate<org.bukkit.block.Block> linkMatch) {
+        return manager != null && manager.drawZpmEnergy(world, minX, minY, minZ, maxX, maxY, maxZ, amount, linkMatch);
+    }
+
+    // ---------- API for The Gate (looked up by name): a generator inside a DHD ----------
+    /** Blocks that can hold a generator. When one is gone (a broken DHD) its generator drops out. */
+    public void registerGeneratorHost(java.util.function.Predicate<org.bukkit.block.Block> isHost) {
+        if (manager != null) manager.registerHost(isHost);
+    }
+
+    public boolean isGeneratorItem(org.bukkit.inventory.ItemStack item) {
+        return manager != null && manager.isHostable(item);
+    }
+
+    /** Puts one generator of this item into the block (the caller takes it from the player). */
+    public boolean insertHostedGenerator(org.bukkit.block.Block host, org.bukkit.inventory.ItemStack item) {
+        return manager != null && manager.insertHosted(host, item);
+    }
+
+    /** Takes it out again: the generator item first, then the crystals from its tank. Empty if there is none. */
+    public java.util.List<org.bukkit.inventory.ItemStack> removeHostedGenerator(org.bukkit.block.Block host) {
+        return manager == null ? java.util.List.of() : manager.removeHosted(host);
+    }
+
+    /** Menu icon of the generator in this block, null if there is none. */
+    public org.bukkit.inventory.ItemStack hostedGeneratorIcon(org.bukkit.block.Block host) {
+        return manager == null ? null : manager.hostedIcon(host);
+    }
+
+    /** True if the generator in this block has energy left. */
+    public boolean hostedGeneratorRuns(org.bukkit.block.Block host) {
+        return manager != null && manager.hostedRuns(host);
+    }
+
+    /** Opens the fuel tank of the generator in this block. False if there is none. */
+    public boolean openHostedTank(Player player, org.bukkit.block.Block host) {
+        GeneratorManager.State s = manager == null ? null : manager.hostedAt(host.getLocation());
+        if (s == null) return false;
+        manager.giveRefund(player, s);
+        player.openInventory(new GeneratorGui(host.getLocation(), s, manager, true).getInventory());
+        return true;
+    }
+
     /** Adds the energy settings to a config.yml written by an older version (keeps its comments). */
     private void migrateEnergyConfig() {
         if (getConfig().isSet("energy")) return;
@@ -195,19 +271,110 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
         reloadConfig();
     }
 
-    /** Adds the Mk2 settings to a config.yml written by an older version (keeps its comments). */
-    private void migrateMk2Config() {
-        if (getConfig().isSet("mk2")) return;
+    /** Adds the generator tiers to a config.yml written by an older version (keeps its comments). */
+    private void migrateTiersConfig() {
+        if (getConfig().isSet("tiers")) return;
         java.io.File f = new java.io.File(getDataFolder(), "config.yml");
         if (!f.isFile()) return;
         String nl = System.lineSeparator();
         try (java.io.FileWriter w = new java.io.FileWriter(f, true)) {
             w.write(nl + "# --- Added automatically by a RedstoneGenerator update ---" + nl);
-            w.write("mk2:" + nl);
-            w.write("  # how much fuel the Redstone Generator Mk2 burns compared to the Mk1 (0.5 = 50% less)" + nl);
-            w.write("  fuel-multiplier: 0.5" + nl);
+            for (String line : TIERS_CONFIG) w.write(line + nl);
         } catch (java.io.IOException ex) {
-            getLogger().log(java.util.logging.Level.WARNING, "Could not add the Mk2 settings to config.yml", ex);
+            getLogger().log(java.util.logging.Level.WARNING, "Could not add the tier settings to config.yml", ex);
+            return;
+        }
+        reloadConfig();
+    }
+
+    /** The tiers section, as written into an older config.yml (same as the default config). */
+    private static final String[] TIERS_CONFIG = {
+            "# What each generator can do. max-links / power-cap / max-jump-energy: 0 = no limit.",
+            "# power-cap: the most energy per second it can give - asked for more, it switches off (overload).",
+            "# max-jump-energy: the most energy one Gate dial may take (The Gate: 20 + 1 per 50 blocks,",
+            "#   150 to another world, 300 to another server).",
+            "tiers:",
+            "  prototype:",
+            "    max-radius: 10",
+            "    max-links: 4",
+            "    pulse-links: false",
+            "    power-cap: 3.0",
+            "    max-jump-energy: 100",
+            "    transformer: false",
+            "    tank-slots: 3",
+            "    # energy it delivers before it burns out (oxidizing on the way), and how much of that",
+            "    # each repair takes away (0.10 = 10% less every time)",
+            "    lifetime-energy: 20000",
+            "    repair-life-loss: 0.10",
+            "  mk1:",
+            "    max-radius: 150",
+            "    max-links: 0",
+            "    pulse-links: true",
+            "    power-cap: 15.0",
+            "    max-jump-energy: 250",
+            "    transformer: true",
+            "    tank-slots: 9",
+            "  mk2:",
+            "    max-radius: 300",
+            "    max-links: 0",
+            "    pulse-links: true",
+            "    power-cap: 0",
+            "    max-jump-energy: 0",
+            "    transformer: true",
+            "    tank-slots: 9",
+            "  # the Ancient ZPM Power Station and a ZPM in a DHD (no tank: they run on the ZPM's charge)",
+            "  zpm:",
+            "    max-radius: 150",
+            "    max-links: 0",
+            "    pulse-links: true",
+            "    power-cap: 0",
+            "    max-jump-energy: 1000",
+            "    transformer: true",
+    };
+
+    /** The zpm section, as written into an older config.yml (same as the default config). */
+    private static final String[] ZPM_CONFIG = {
+            "# The ZPM: a block with a huge charge that can't be refilled. It works on an Ancient ZPM Power Station",
+            "# (place it on the piston) or inside a Gate's DHD.",
+            "zpm:",
+            "  # energy in a new ZPM (an amethyst cluster is worth 480)",
+            "  charge: 500000",
+            "  # charge it loses per unit of energy it gives (0.5 = lasts twice as long, 2.0 = half as long)",
+            "  drain:",
+            "    ancient-station: 0.5",
+            "    dhd: 1.0",
+            "  # a new ZPM can turn up in freshly generated chests of these loot tables (chance per chest)",
+            "  loot:",
+            "    enabled: true",
+            "    chance-percent: 3.0",
+            "    tables:",
+            "      - minecraft:chests/ancient_city",
+    };
+
+    /** Adds the ZPM settings to a config.yml from when ZPM stations ran on amethyst; stations lose their power cap. */
+    private void migrateZpmConfig() {
+        if (getConfig().isSet("zpm")) return;
+        java.nio.file.Path f = getDataFolder().toPath().resolve("config.yml");
+        if (!java.nio.file.Files.isRegularFile(f)) return;
+        String nl = System.lineSeparator();
+        double drain = getConfig().getDouble("mk2.fuel-multiplier", 0.5);
+        try {
+            java.util.List<String> lines = new java.util.ArrayList<>(java.nio.file.Files.readAllLines(f));
+            boolean tiers = false, zpm = false;
+            for (int i = 0; i < lines.size(); i++) {
+                String line = lines.get(i);
+                if (line.matches("\\S.*") && !line.startsWith("#")) tiers = line.startsWith("tiers:");
+                if (line.matches("  \\w.*")) zpm = tiers && line.startsWith("  zpm:");
+                if (zpm && line.matches("\\s+power-cap:\\s*15(\\.0)?\\s*")) lines.set(i, "    power-cap: 0");
+            }
+            lines.add("");
+            lines.add("# --- Added automatically by a RedstoneGenerator update ---");
+            for (String line : ZPM_CONFIG) {
+                lines.add(line.startsWith("    ancient-station:") ? "    ancient-station: " + drain : line);
+            }
+            java.nio.file.Files.writeString(f, String.join(nl, lines) + nl);
+        } catch (java.io.IOException ex) {
+            getLogger().log(java.util.logging.Level.WARNING, "Could not add the ZPM settings to config.yml", ex);
             return;
         }
         reloadConfig();
@@ -260,10 +427,10 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
         if (args.length >= 1 && args[0].equalsIgnoreCase("give")) {
-            // /rgen give [mk1|mk2|transformer|ancient_panel|orange_panel] [player] (blue_panel = old name of ancient_panel)
+            // /rgen give [prototype|mk1|mk2|zpm|zpm_station|transformer|ancient_panel|orange_panel] [player] [zpm: charge in %] (blue_panel = old name of ancient_panel)
             String what = args.length >= 2 ? args[1].toLowerCase(java.util.Locale.ROOT) : "mk1";
             if (what.equals("blue_panel")) what = "ancient_panel";
-            boolean named = java.util.List.of("mk1", "mk2", "transformer", "ancient_panel", "orange_panel").contains(what);
+            boolean named = GIVE_NAMES.contains(what);
             if (!named) what = "mk1";
             int playerArg = named ? 2 : 1;
             Player target = args.length > playerArg
@@ -274,14 +441,20 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
                 return true;
             }
             org.bukkit.inventory.ItemStack item = switch (what) {
-                case "mk2" -> manager.createMk2Item(0, manager.defaultRadius());
+                case "prototype" -> manager.createTierItem(GeneratorManager.Tier.PROTOTYPE, 0, manager.defaultRadius(), 0, 0);
+                case "mk2" -> manager.createTierItem(GeneratorManager.Tier.MK2, 0, manager.defaultRadius(), 0, 0);
+                case "zpm" -> manager.createCore((int) Math.round(manager.maxCharge() / 100.0 * percent(args, playerArg + 1)));
+                case "zpm_station" -> manager.createZpmItem(manager.defaultRadius());
                 case "transformer" -> manager.createTransformerItem();
                 case "ancient_panel" -> panels.createItem("ancient");
                 case "orange_panel" -> panels.createItem("orange");
                 default -> manager.createItem(0, manager.defaultRadius());
             };
             String name = switch (what) {
+                case "prototype" -> "Prototype Generator";
                 case "mk2" -> "Redstone Generator Mk2";
+                case "zpm" -> "ZPM";
+                case "zpm_station" -> "Ancient ZPM Power Station";
                 case "transformer" -> "Generator Transformer";
                 case "ancient_panel" -> ControlPanels.title("ancient");
                 case "orange_panel" -> ControlPanels.title("orange");
@@ -292,7 +465,7 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
             sender.sendMessage(Component.text("Gave a " + name + " to " + target.getName(), NamedTextColor.GREEN));
             return true;
         }
-        sender.sendMessage(Component.text("Usage: /" + label + " give [mk1|mk2|transformer|ancient_panel|orange_panel] [player]",
+        sender.sendMessage(Component.text("Usage: /" + label + " give [" + String.join("|", GIVE_NAMES) + "] [player]",
                 NamedTextColor.YELLOW));
         return true;
     }
@@ -301,7 +474,20 @@ public final class RedstoneGeneratorPlugin extends JavaPlugin {
     public java.util.List<String> onTabComplete(CommandSender sender, Command cmd, String label, String[] args) {
         if (args.length == 1) return java.util.List.of("give");
         if (args.length == 2 && args[0].equalsIgnoreCase("give"))
-            return java.util.List.of("mk1", "mk2", "transformer", "ancient_panel", "orange_panel");
+            return GIVE_NAMES;
         return null;
     }
+
+    /** A charge in percent (0-100) from the command, 100 if there is none. */
+    private static double percent(String[] args, int i) {
+        if (args.length <= i) return 100;
+        try {
+            return Math.max(0, Math.min(100, Double.parseDouble(args[i].replace("%", ""))));
+        } catch (NumberFormatException ex) {
+            return 100;
+        }
+    }
+
+    private static final java.util.List<String> GIVE_NAMES =
+            java.util.List.of("prototype", "mk1", "mk2", "zpm", "zpm_station", "transformer", "ancient_panel", "orange_panel");
 }

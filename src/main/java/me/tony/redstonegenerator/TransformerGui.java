@@ -105,8 +105,12 @@ public final class TransformerGui implements InventoryHolder {
                 }
             }
             List<String> lore = new ArrayList<>();
-            lore.add("Amethyst in tank: " + m.tankItems(s.id()) + " items");
-            lore.add("Energy: " + energy);
+            if (m.isZpm(s)) {
+                lore.add("ZPM station - " + (m.hasZpm(s) ? m.chargeText(s.fuel()) : "no ZPM"));
+            } else {
+                lore.add("Amethyst in tank: " + m.tankItems(s.id()) + " items");
+                lore.add("Energy: " + energy);
+            }
             if (s.active()) {
                 lore.add(String.format("Load of its devices: %.2f/s", m.demand(s)));
                 lore.add(String.format("Burning: %.2f energy/s", m.load(s)));

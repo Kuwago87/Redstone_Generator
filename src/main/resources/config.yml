@@ -29,13 +29,66 @@ transformer:
 control-panel:
   # no distance limit: things on a switch are capped by their generator's zone instead
   # no limit on how many things one switch (15 per panel) can switch
-mk2:
-  # how much fuel the Redstone Generator Mk2 burns compared to the Mk1 (0.5 = 50% less)
-  fuel-multiplier: 0.5
+# What each generator can do. max-links / power-cap / max-jump-energy: 0 = no limit.
+# power-cap: the most energy per second it can give - asked for more, it switches off (overload).
+# max-jump-energy: the most energy one Gate dial may take (The Gate: 20 + 1 per 50 blocks,
+#   150 to another world, 300 to another server).
+tiers:
+  prototype:
+    max-radius: 10
+    max-links: 4
+    pulse-links: false
+    power-cap: 3.0
+    max-jump-energy: 100
+    transformer: false
+    tank-slots: 3
+    # energy it delivers before it burns out (oxidizing on the way), and how much of that
+    # each repair takes away (0.10 = 10% less every time)
+    lifetime-energy: 20000
+    repair-life-loss: 0.10
+  mk1:
+    max-radius: 150
+    max-links: 0
+    pulse-links: true
+    power-cap: 15.0
+    max-jump-energy: 250
+    transformer: true
+    tank-slots: 9
+  mk2:
+    max-radius: 300
+    max-links: 0
+    pulse-links: true
+    power-cap: 0
+    max-jump-energy: 0
+    transformer: true
+    tank-slots: 9
+  # the Ancient ZPM Power Station and a ZPM in a DHD (no tank: they run on the ZPM's charge)
+  zpm:
+    max-radius: 150
+    max-links: 0
+    pulse-links: true
+    power-cap: 0
+    max-jump-energy: 1000
+    transformer: true
+# The ZPM: a block with a huge charge that can't be refilled. It works on an Ancient ZPM Power Station
+# (place it on the piston) or inside a Gate's DHD.
+zpm:
+  # energy in a new ZPM (an amethyst cluster is worth 480)
+  charge: 500000
+  # charge it loses per unit of energy it gives (0.5 = lasts twice as long, 2.0 = half as long)
+  drain:
+    ancient-station: 0.5
+    dhd: 1.0
+  # a new ZPM can turn up in freshly generated chests of these loot tables (chance per chest)
+  loot:
+    enabled: true
+    chance-percent: 3.0
+    tables:
+      - minecraft:chests/ancient_city
 zone:
   default-radius: 8
   min-radius: 2
-  max-radius: 50
+  max-radius: 50  # not used any more - each tier has its own (tiers.*.max-radius)
 gui:
   # grey glass panes in the unused slots while the skin is showing (always on without it)
   filler: false
@@ -49,6 +102,9 @@ gui:
     transformer-glyph: "\uE001"
     # the control panel window's background (same font)
     panel-glyph: "\uE002"
+    # the prototype generator's window background: 3 tank slots in the middle of the first row
+    # ("" = use the normal generator window)
+    prototype-glyph: "\uE003"
     shift: "\uF808"
     # the generator's name ("Generator Mk1 #N") drawn on top of the skin
     show-name: true

@@ -6,7 +6,7 @@ doors, lamps, pistons, rails, crafters, dispensers... - and lets switches in a
 control room turn single contraptions on and off. It is also the power source
 for **Energy Force Field** and **The Gate** when those are installed.
 
-Version **1.3.0** - Paper / Paper API **26.3**.
+Version **1.5.0** - Paper / Paper API **26.3**.
 
 ## Requirements
 
@@ -108,23 +108,103 @@ To add another switch for the same contraptions: in control mode select a
 control that is already linked, then click a new control - it switches the
 same contraptions. Sneak to chain onto a control that is already in use.
 
-## Generator Mk2
+## Generator tiers
 
-An upgrade of the generator that **burns 50% less fuel** for the same load
-(`mk2.fuel-multiplier`). It works exactly like the Mk1 (menu, links, zone,
-tank, transformer).
+| | Prototype | Mk1 | Mk2 |
+|---|---|---|---|
+| Block | copper (oxidizes as it wears) | netherite block | crying obsidian |
+| Zone radius | up to 10 | up to 150 | up to 300 |
+| Links | 4 in all, no pulse links | unlimited | unlimited |
+| Power cap | 3 energy/s | 15 energy/s | none |
+| Gate dial (one draw) | up to 100 energy (~4,000 blocks, same world) | up to 250 (same world + other worlds) | anything (other servers too) |
+| Transformer | no | yes | yes |
+| Tank | 3 slots | 9 slots | 9 slots |
+| Wear | burns out | - | - |
 
-- **One item, two blocks**: placing it puts a sticky piston (facing up) where
-  you place it, with the generator on top. It needs a free block above.
-- **The lift**: while the generator is switched off or out of fuel, the piston
-  pushes it up; while it's running, the piston pulls it back down. Keep a
-  third block of room above it.
-- **Breaking** the generator, the piston or the piston head (or sneak +
-  right-click with an empty hand) gives the Mk2 item back with its fuel and
-  zone. Other pistons can't move a Mk2 or its piston.
-- **Getting one**: with Aetherius Core installed, craft a Redstone Generator +
-  a sticky piston (anywhere in the grid). The Mk2 keeps the generator's fuel
-  and zone. Without Core: `/rgen give mk2 [player]` or the `/cb` menu.
+All numbers are in `tiers.*` in config.yml.
+
+- **Power cap**: a generator asked for more energy per second than its cap
+  (its links plus force fields, wormholes...) **overloads**: it switches off
+  with a message, and the menu shows "OVERLOADED". Link fewer things, share
+  the load on a transformer (the caps of its generators add up), or upgrade.
+- **Gate dials** bigger than the tier's `max-jump-energy` are refused (The
+  Gate sees too little energy).
+
+### The Prototype
+
+The early-game generator: cheap, small and worn out by use.
+
+- **Wear**: every unit of energy it delivers wears it. Its copper oxidizes
+  stage by stage - fresh, exposed, weathered, oxidized (25% each) - and at
+  100% it **burns out** and can't be switched on. The wear is kept on the
+  item when it's picked up. Players nearby are warned at 90%.
+- Its lifetime is `tiers.prototype.lifetime-energy` (20,000 energy: about
+  two hours of an open wormhole, or ~300 short Gate jumps).
+- **Repair** (crafting): the prototype + 2 copper ingots + a honeycomb + an
+  amethyst shard = one stage (25%) less wear - burnt out ones too. Every
+  repair lowers its maximum life by `repair-life-loss` (10%).
+- Axes, honeycomb and lightning don't change its copper; only crafting does.
+
+### Recipes (with Aetherius Core)
+
+All shapeless, in Aetherius Core's config.yml. Upgrades keep the generator's
+fuel and zone radius (up to the new tier's limit).
+
+| Item | Ingredients |
+|---|---|
+| Prototype Generator | 4 copper ingots, 2 redstone, 2 amethyst shards, furnace |
+| Prototype repair | a prototype, 2 copper ingots, honeycomb, amethyst shard |
+| Generator Mk1 | a prototype (any wear), 4 redstone blocks, 3 amethyst blocks, netherite ingot |
+| Generator Mk2 | a Mk1, nether star, 4 crying obsidian, 3 redstone blocks |
+| Ancient ZPM Power Station | sticky piston, 2 gilded blackstone, 2 amethyst blocks, 4 redstone blocks (without a ZPM) |
+| Generator Transformer | 4 copper ingots, 3 redstone, gilded blackstone, lightning rod |
+
+Generators and transformers can't be used in any other recipe (a generator
+is still a netherite / copper block to vanilla crafting).
+
+## Inside a Gate's DHD
+
+With The Gate, a generator can go inside a DHD instead of being placed: open
+the dial menu and put it in the fourth row, first slot (owner and co-owners).
+It powers only that gate, is always on, burns nothing while the gate is idle,
+and keeps its tier's jump limit. Right-click it for its tank, left-click to
+take it out. It can't join a transformer.
+
+## The ZPM and the Ancient ZPM Power Station
+
+A **ZPM** is a block with a huge charge (`zpm.charge`, 500,000 energy) that
+can't be refilled. On its own it does nothing. It works in two places:
+
+- **On an Ancient ZPM Power Station**: the station is a sticky piston. Place a
+  ZPM on top of it and it connects and starts by itself. The station then
+  works like a generator (menu, zone up to 150, links, transformer, no power
+  cap - `tiers.zpm`), but without a tank. Each unit of energy takes only half
+  a unit of charge (`zpm.drain.ancient-station`).
+- **In a Gate's DHD** (generator slot), powering just that gate
+  (`zpm.drain.dhd`).
+
+Using it:
+
+- A ZPM that powers nothing loses no charge, even while the station is on.
+- **On or off**: it glows and sits down while the station is on. Switched off,
+  the piston lifts it and it goes dark. Leave 2 free blocks above the station.
+- **Taking it out**: break the ZPM. It keeps its charge, and the station keeps
+  its links and settings. Breaking the station drops both.
+- **Depleted**: with no charge left it cracks and the station switches off.
+- **Gates**: a gate powered by a ZPM dials any gate on the server, at a capped
+  price (see The Gate's `DialCost.ZpmMax`). This also works through a
+  transformer; the ZPM itself pays.
+- Explosions and other pistons can't break or move a ZPM or a station.
+
+New ZPMs are rare loot in the chests of Ancient Cities that haven't been
+opened yet (`zpm.loot`, 3% per chest). There is no recipe by default; with
+Aetherius Core you can add one with the result `RedstoneGenerator:zpm`. Admins:
+`/rgen give zpm [player] [charge in %]` and `/rgen give zpm_station [player]`.
+
+**Updating**: stations from before the ZPM block each get a full ZPM (one in a
+DHD becomes a ZPM), and their crystals are given back when they're opened,
+broken or taken out. The old data is kept in `generators.yml.before-zpm` and
+`tanks.yml.before-zpm`.
 
 ## Transformer
 
@@ -169,7 +249,8 @@ RedstoneGenerator offers a small API that other plugins call by reflection
 
 For plugin authors, on `RedstoneGeneratorPlugin`: `powersArea`,
 `registerExternalTarget`, `setExternalState`, `describeGenerators`,
-`registerLoadSource`, `availableEnergy`, `drawEnergy`.
+`registerLoadSource`, `availableEnergy`, `drawEnergy`, `zpmEnergy`,
+`drawZpmEnergy`.
 
 ## Menu skin (resource pack)
 
@@ -195,14 +276,36 @@ same way (glyph `\uE001`, `gui.skin.transformer-glyph`). Players without the pac
 - `tank.max-per-slot` - items per tank slot (1-64)
 - `hoppers.enabled` - hoppers feed the tank
 - `pulse.interval-seconds` / `pulse.duration-ticks` - pulse links
-- `zone.default-radius` / `min-radius` / `max-radius`
+- `zone.default-radius` / `min-radius` (the max radius is per tier now)
+- `tiers.*` - what each generator tier can do (radius, links, power cap, Gate dials, tank, prototype wear)
 - `transformer.range` - how far a generator may be from its transformer
-- `mk2.fuel-multiplier` - fuel the Mk2 burns compared to the Mk1 (0.5 = half)
+- `zpm.*` - the ZPM: its charge, how fast it drains, and the loot chests it turns up in
 - `gui.filler` - grey panes in unused slots (off while the skin draws them)
 - `gui.skin.*` - font, glyph, shift, name position / colour, `info-model`
 
-Older config files get new sections (like `energy`, `transformer` and `mk2`) added
+Older config files get new sections (like `energy`, `transformer`, `tiers` and `zpm`) added
 automatically.
+
+## Changes in 1.5.0
+
+- **The ZPM block**: ZPM stations run on a ZPM placed on their piston instead
+  of amethyst. `/rgen give zpm` gives the ZPM now, `zpm_station` the station.
+- **Generator inside a DHD** (The Gate 3.4.0): any tier can sit in the dial
+  menu and power just that gate.
+- **ZPM dialing** (The Gate 3.4.0): a gate powered by a ZPM can dial any gate.
+- An overloaded generator no longer loses the crystal it was burning.
+
+## Changes in 1.4.0
+
+- **Generator tiers**: the early **Prototype** (copper, wears out and
+  oxidizes, repairable), the **Mk1** and a new late-game **Mk2** (crying
+  obsidian) - with zone, link, power cap and Gate dial limits per tier.
+- The 1.3.0 Mk2 (piston lift) is now the **Ancient ZPM Power Station**.
+- **Power cap / overload**, `/rgen give prototype|mk1|mk2|zpm`, radius
+  buttons step by 10 with shift-click.
+- **Recipes** for every generator and the transformer (Aetherius Core), and
+  generators can no longer be crafted back into ingots.
+- **Control panels**.
 
 ## Changes in 1.3.0
 

@@ -356,8 +356,7 @@ public final class ControlPanels implements Listener {
 
     private void sourceClick(Player p, Linking l, Panel panel, Block clicked) {
         Block target = clicked;
-        Block lifted = manager.mk2OfLift(clicked);
-        if (lifted != null) target = lifted;
+        target = manager.generatorPart(clicked);
         if (!manager.isGenerator(target) && !manager.isTransformer(target)) {
             p.sendActionBar(Component.text("Only generators and transformers can power a control panel.", NamedTextColor.RED));
             return;
@@ -404,9 +403,7 @@ public final class ControlPanels implements Listener {
         }
         Switch sw = panel.switches[l.index()];
         World w = clicked.getWorld();
-        Block target = clicked;
-        Block lifted = manager.mk2OfLift(clicked); // a Mk2's piston stands for its generator
-        if (lifted != null) target = lifted;
+        Block target = manager.generatorPart(clicked); // any part of a ZPM station counts as the station
         Block source = null; // the generator a new owned contraption is added to
         if (!manager.isGenerator(target) && !manager.isTransformer(target)) {
             target = manager.normalize(clicked);
@@ -438,6 +435,11 @@ public final class ControlPanels implements Listener {
         GeneratorManager.BlockPos pos = GeneratorManager.BlockPos.of(target);
         boolean unlink = sw.links.contains(pos);
         if (!unlink) {
+            String refusal = source == null ? null : manager.linkRefusal(source, target, false);
+            if (refusal != null) {
+                p.sendActionBar(Component.text(refusal, NamedTextColor.RED));
+                return;
+            }
             if (manager.isExternal(target) && !manager.mayLinkExternal(p, target)) {
                 p.sendActionBar(Component.text("You can't link that - it belongs to someone else.", NamedTextColor.RED));
                 return;
@@ -574,7 +576,7 @@ public final class ControlPanels implements Listener {
         if (s == null) return "a generator is gone";
         if (!loaded(gl) || !manager.isGenerator(gl.getBlock())) return "generator #" + s.id() + " isn't loaded";
         if (s.active() == on) return null;
-        if (on && !manager.hasEnergy(gl, s)) return "generator #" + s.id() + " has no fuel";
+        if (on && !manager.hasEnergy(gl, s)) return "generator #" + s.id() + (manager.isZpm(s) ? " has no charged ZPM" : " has no fuel");
         manager.setActive(gl.getBlock(), on);
         return null;
     }
@@ -826,13 +828,13 @@ public final class ControlPanels implements Listener {
                 Location l = new Location(w, sec.getInt("x"), sec.getInt("y"), sec.getInt("z"));
                 String color = normalize(sec.getString("color", "ancient"));
                 Panel panel = new Panel(Integer.parseInt(key), COLORS.contains(color) ? color : "ancient");
-                for (String pos : sec.getStringList("sources")) panel.sources.add(GeneratorManager.BlockPos.parse(pos));
+                for (String pos : sec.getStringList("sources")) panel.sources.add(manager.stationMovedFrom(w, GeneratorManager.BlockPos.parse(pos)));
                 for (int i = 0; i < SWITCHES; i++) {
                     ConfigurationSection s = sec.getConfigurationSection("switches." + (i + 1));
                     if (s == null) continue;
                     panel.switches[i].on = s.getBoolean("on");
                     panel.switches[i].name = s.getString("name");
-                    for (String pos : s.getStringList("links")) panel.switches[i].links.add(GeneratorManager.BlockPos.parse(pos));
+                    for (String pos : s.getStringList("links")) panel.switches[i].links.add(manager.stationMovedFrom(w, GeneratorManager.BlockPos.parse(pos)));
                     for (String pos : s.getStringList("owned")) panel.switches[i].owned.add(GeneratorManager.BlockPos.parse(pos));
                 }
                 panels.put(l, panel);

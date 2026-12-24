@@ -124,6 +124,38 @@ public final class GeneratorManager {
                             BiConsumer<Block, Boolean> apply, boolean startsOff) { }
 
     static final Material BLOCK = Material.NETHERITE_BLOCK;
+    /** The Mk2 generator block. */
+    static final Material MK2_BLOCK = Material.CRYING_OBSIDIAN;
+    /** The prototype's item; placed, it shows its wear as the 4 (waxed) copper stages. */
+    static final Material PROTOTYPE_ITEM = Material.WAXED_COPPER_BLOCK;
+    private static final Material[] PROTOTYPE_STAGES = {Material.WAXED_COPPER_BLOCK, Material.WAXED_EXPOSED_COPPER,
+            Material.WAXED_WEATHERED_COPPER, Material.WAXED_OXIDIZED_COPPER};
+    private static final String[] STAGE_NAMES = {"Fresh", "Exposed", "Weathered", "Oxidized"};
+
+    /** Generator tiers. The Ancient ZPM Power Station is tracked apart (zpm); its limits are tiers.zpm. */
+    public enum Tier { PROTOTYPE, MK1, MK2 }
+
+    /**
+     * What a generator may do (config.yml tiers.&lt;name&gt;). maxLinks, powerCap and maxJump: 0 = no limit.
+     * powerCap: the most energy per second it can deliver. maxJump: the most energy for one draw (a Gate dial).
+     */
+    public record Limits(int maxRadius, int maxLinks, boolean pulseLinks, double powerCap, int maxJump,
+                         boolean transformer, int tankSlots) { }
+
+    static boolean isPrototypeMaterial(Material m) {
+        for (Material st : PROTOTYPE_STAGES) if (st == m) return true;
+        return false;
+    }
+
+    /** Any block a generator can be (but a ZPM station, which is a sticky piston): Mk1 (netherite), Mk2 (crying obsidian), prototype (copper stages). */
+    static boolean isGenMaterial(Material m) {
+        return m == BLOCK || m == MK2_BLOCK || isPrototypeMaterial(m);
+    }
+
+    /** A ZPM station's block (a piston that is just retracting is a "moving piston" for a moment). */
+    private static boolean isStationMaterial(Material m) {
+        return m == Material.STICKY_PISTON || m == Material.MOVING_PISTON;
+    }
 
     /**
      * A transformer (gilded blackstone): up to 5 generators, by id in link order, that share their load.
@@ -139,7 +171,7 @@ public final class GeneratorManager {
     }
 
     /** What happened when a generator was clicked while linking a transformer. */
-    public enum TransformerLink { LINKED, UNLINKED, FULL, OTHER_TRANSFORMER, OUT_OF_RANGE }
+    public enum TransformerLink { LINKED, UNLINKED, FULL, OTHER_TRANSFORMER, OUT_OF_RANGE, NOT_ALLOWED }
 
     public static final int TRANSFORMER_SLOTS = 5;
     private static final Material TRANSFORMER_BLOCK = Material.GILDED_BLACKSTONE;
@@ -149,9 +181,25 @@ public final class GeneratorManager {
     private final NamespacedKey keyFuel;
     private final NamespacedKey keyRadius;
     private final NamespacedKey keyTransformer;
-    private final NamespacedKey keyMk2;
-    // generator ids that are a Mk2 (with a lift piston and a lower fuel burn) - saved to generators.yml
-    private final Set<Integer> mk2 = new HashSet<>();
+    private final NamespacedKey keyZpm;
+    private final NamespacedKey keySocket;
+    private final NamespacedKey keyCore;
+    private final NamespacedKey keyCharge;
+    // generator ids that are an Ancient ZPM Power Station: a sticky piston that runs on the ZPM on top of it.
+    // While a ZPM is plugged in, its charge is the station's fuel(). Saved as "mk2" in generators.yml
+    private final Set<Integer> zpm = new HashSet<>();
+    // generator ids that aren't a Mk1: prototypes and Mk2s (saved to generators.yml)
+    private final Map<Integer, Tier> tiers = new HashMap<>();
+    // prototypes: wear (0 = new, 1 = burnt out) and how often they were repaired (saved to generators.yml)
+    private final Map<Integer, Double> wear = new HashMap<>();
+    private final Map<Integer, Integer> repairs = new HashMap<>();
+    // generators that switched off because they were asked for more than their power cap (shown in the menu)
+    private final Set<Integer> overloaded = new HashSet<>();
+    // generators the current tick switches off for overload
+    private final Set<Location> overloadNow = new HashSet<>();
+    private final NamespacedKey keyTier;
+    private final NamespacedKey keyWear;
+    private final NamespacedKey keyRepairs;
     // transformers by block (saved to generators.yml)
     private final Map<Location, Transformer> transformers = new HashMap<>();
     // players linking generators to a transformer: player -> transformer
@@ -161,6 +209,25 @@ public final class GeneratorManager {
     private int nextTransformerId = 1;
     // A netherite block has no tile entity, so all generator data lives here (saved to generators.yml)
     private final Map<Location, State> generators = new HashMap<>();
+    // generators inside another plugin's block (The Gate's DHD), apart from the placed ones (saved to generators.yml)
+    private final Map<Location, State> hosted = new HashMap<>();
+    // saved hosted generators whose world isn't loaded: kept as they are
+    private final List<String> hostedElsewhere = new ArrayList<>();
+    // host blocks that are gone -> for how many seconds
+    private final Map<Location, Integer> hostMissing = new HashMap<>();
+    private Predicate<Block> hostCheck;
+    // hosted ids that are a bare ZPM (its charge is the fuel())
+    private final Set<Integer> cores = new HashSet<>();
+    // placed ZPM blocks -> charge (for a plugged one the station's fuel() is what counts, copied here on save)
+    private final Map<Location, Integer> zpms = new HashMap<>();
+    // station -> the ZPM block plugged into it
+    private final Map<Location, Location> plugged = new HashMap<>();
+    // saved ZPMs whose world isn't loaded: kept as they are
+    private final List<String> zpmsElsewhere = new ArrayList<>();
+    // what players get back from stations that ran on amethyst (before the ZPM block), by generator id
+    private final Map<Integer, List<ItemStack>> refunds = new HashMap<>();
+    // where stations from before the ZPM block were saved (their generator block) -> their piston
+    private final Map<Location, Location> movedStations = new HashMap<>();
     // block kinds other plugins registered as linkable contraptions
     private final List<External> externals = new ArrayList<>();
     // fuel tanks by generator id (saved to tanks.yml)
@@ -213,7 +280,13 @@ public final class GeneratorManager {
         this.keyFuel = new NamespacedKey(plugin, "fuel");
         this.keyRadius = new NamespacedKey(plugin, "radius");
         this.keyTransformer = new NamespacedKey(plugin, "transformer");
-        this.keyMk2 = new NamespacedKey(plugin, "mk2");
+        this.keyZpm = new NamespacedKey(plugin, "mk2"); // the ZPM was the first "Mk2": same tag, so old items stay ZPMs
+        this.keySocket = new NamespacedKey(plugin, "socket"); // a station item without it is from before the ZPM block
+        this.keyCore = new NamespacedKey(plugin, "zpm");
+        this.keyCharge = new NamespacedKey(plugin, "charge");
+        this.keyTier = new NamespacedKey(plugin, "tier");
+        this.keyWear = new NamespacedKey(plugin, "wear");
+        this.keyRepairs = new NamespacedKey(plugin, "repairs");
         this.file = new File(plugin.getDataFolder(), "generators.yml");
         this.tanksFile = new File(plugin.getDataFolder(), "tanks.yml");
     }
@@ -232,6 +305,13 @@ public final class GeneratorManager {
     public boolean skinEnabled() { return plugin.getConfig().getBoolean("gui.skin.enabled", true) && AetheriusCore.packActive(); }
     public String skinFont() { return plugin.getConfig().getString("gui.skin.font", "redstonegenerator:gui"); }
     public String skinGlyph() { return plugin.getConfig().getString("gui.skin.glyph", "\uE000"); }
+    /** The prototype window's background glyph ("" = the normal generator window). */
+    public String prototypeGlyph() { return plugin.getConfig().getString("gui.skin.prototype-glyph", "\uE003"); }
+    /** The window background for this generator: the prototype has its own (3 tank slots). */
+    public String skinGlyph(State s) {
+        String proto = prototypeGlyph();
+        return isPrototype(s) && !proto.isEmpty() ? proto : skinGlyph();
+    }
     /** The transformer window's background glyph (same font as the generator's). */
     public String transformerGlyph() { return plugin.getConfig().getString("gui.skin.transformer-glyph", "\uE001"); }
     /** Item model for the energy info slot - a blank model from the pack so only the tooltip shows ("" = amethyst icon). */
@@ -283,42 +363,159 @@ public final class GeneratorManager {
     }
 
     // ---------- item ----------
+    /** A Redstone Generator Mk1. */
     public ItemStack createItem(int fuel, int radius) {
-        return createItem(fuel, radius, false);
+        return buildItem(Tier.MK1, false, fuel, radius, 0, 0);
     }
 
-    /** The Mk2: places the generator on a sticky piston that lifts it while it's off, and burns less fuel. */
-    public ItemStack createMk2Item(int fuel, int radius) {
-        return createItem(fuel, radius, true);
+    /** The Ancient ZPM Power Station: a piston that powers its zone once a ZPM is placed on it. */
+    public ItemStack createZpmItem(int radius) {
+        return buildItem(Tier.MK1, true, 0, radius, 0, 0);
     }
 
-    private ItemStack createItem(int fuel, int radius, boolean isMk2) {
+    /** A ZPM with this much charge left. */
+    public ItemStack createCore(int charge) {
         ItemStack item = new ItemStack(BLOCK);
         ItemMeta meta = item.getItemMeta();
-        if (isMk2) {
-            meta.displayName(text("Redstone Generator Mk2", NamedTextColor.RED));
-            int saved = (int) Math.round((1.0 - mk2FuelMultiplier()) * 100);
-            meta.lore(List.of(
-                    text("Right-click to open the control panel", NamedTextColor.GRAY),
-                    text("Fuel: amethyst shards, buds and clusters", NamedTextColor.LIGHT_PURPLE),
-                    text("Burns " + saved + "% less fuel than the Mk1", NamedTextColor.GREEN),
-                    text("Sits on a sticky piston: up while off, down while running", NamedTextColor.GRAY),
-                    text("Needs 3 blocks of height", NamedTextColor.DARK_GRAY)));
-        } else {
-            meta.displayName(text("Redstone Generator Mk1", NamedTextColor.RED));
-            meta.lore(List.of(
-                    text("Right-click to open the control panel", NamedTextColor.GRAY),
-                    text("Fuel: amethyst shards, buds and clusters", NamedTextColor.LIGHT_PURPLE)));
+        int c = Math.max(0, Math.min(maxCharge(), charge));
+        meta.displayName(c > 0 ? text("ZPM", NamedTextColor.GOLD) : text("Depleted ZPM", NamedTextColor.DARK_GRAY));
+        List<Component> lore = new ArrayList<>();
+        lore.add(text(chargeText(c), c > 0 ? NamedTextColor.GREEN : NamedTextColor.RED));
+        if (c > 0) {
+            lore.add(text("Place it on an Ancient ZPM Power Station,", NamedTextColor.GRAY));
+            lore.add(text("or put it in a Gate's DHD", NamedTextColor.GRAY));
         }
-        PersistentDataContainer pdc = meta.getPersistentDataContainer();
-        pdc.set(keyGen, PersistentDataType.BYTE, (byte) 1);
-        if (isMk2) pdc.set(keyMk2, PersistentDataType.BYTE, (byte) 1);
-        String skinId = isMk2 ? "generator_mk2" : "generator";
-        pdc.set(keyFuel, PersistentDataType.INTEGER, fuel);
-        pdc.set(keyRadius, PersistentDataType.INTEGER, radius);
-        skin(meta, skinId);
+        lore.add(text("Can't be recharged", NamedTextColor.DARK_GRAY));
+        meta.lore(lore);
+        meta.setMaxStackSize(1);
+        meta.getPersistentDataContainer().set(keyCore, PersistentDataType.BYTE, (byte) 1);
+        meta.getPersistentDataContainer().set(keyCharge, PersistentDataType.INTEGER, c);
+        skin(meta, c > 0 ? "zpm_station" : "zpm_depleted");
         item.setItemMeta(meta);
         return item;
+    }
+
+    public boolean isCoreItem(ItemStack item) {
+        return item != null && item.getType() == BLOCK && item.hasItemMeta()
+                && item.getItemMeta().getPersistentDataContainer().has(keyCore, PersistentDataType.BYTE);
+    }
+
+    private int itemCharge(ItemStack core) {
+        return core.getItemMeta().getPersistentDataContainer().getOrDefault(keyCharge, PersistentDataType.INTEGER, 0);
+    }
+
+    /** The charge of a new ZPM, in energy. */
+    public int maxCharge() {
+        return Math.max(1, plugin.getConfig().getInt("zpm.charge", 500000));
+    }
+
+    /** "Charge: 73% (365,000 of 500,000)" */
+    public String chargeText(int charge) {
+        if (charge <= 0) return "Depleted";
+        long pct = Math.max(1, Math.round(100.0 * charge / maxCharge()));
+        return String.format(java.util.Locale.ROOT, "Charge: %d%% (%,d of %,d)", pct, charge, maxCharge());
+    }
+
+    /** What can go inside another plugin's block: every generator but a station (it's just a socket), and a ZPM. */
+    public boolean isHostable(ItemStack item) {
+        return isCoreItem(item) || (isGeneratorItem(item) && !isZpmItem(item));
+    }
+
+    /** A Mk1, Mk2 or prototype generator item (a prototype carries its wear and repair count). */
+    public ItemStack createTierItem(Tier tier, int fuel, int radius, double wearValue, int repairCount) {
+        return buildItem(tier, false, fuel, radius, wearValue, repairCount);
+    }
+
+    private ItemStack buildItem(Tier tier, boolean isZpm, int fuel, int radius, double wearValue, int repairCount) {
+        Material mat = isZpm ? BLOCK : tier == Tier.MK2 ? MK2_BLOCK : tier == Tier.PROTOTYPE ? PROTOTYPE_ITEM : BLOCK;
+        ItemStack item = new ItemStack(mat);
+        ItemMeta meta = item.getItemMeta();
+        Limits lim = limits(isZpm ? "zpm" : tierKey(tier));
+        List<Component> lore = new ArrayList<>();
+        lore.add(text("Right-click to open the control panel", NamedTextColor.GRAY));
+        if (!isZpm) lore.add(text("Fuel: amethyst shards, buds and clusters", NamedTextColor.LIGHT_PURPLE));
+        String skinId;
+        if (isZpm) {
+            meta.displayName(text("Ancient ZPM Power Station", NamedTextColor.GOLD));
+            lore.add(text("Runs on a ZPM: place one on its piston", NamedTextColor.LIGHT_PURPLE));
+            lore.add(text("Up while off, down while running", NamedTextColor.GRAY));
+            lore.add(text("Needs 2 free blocks above it", NamedTextColor.DARK_GRAY));
+            meta.setItemModel(Material.STICKY_PISTON.getKey()); // without the pack's skin
+            skinId = "zpm_piston";
+        } else if (tier == Tier.PROTOTYPE) {
+            boolean burnt = wearValue >= 1.0;
+            meta.displayName(text(burnt ? "Burnt-out Prototype Generator" : "Prototype Generator",
+                    burnt ? NamedTextColor.DARK_GRAY : NamedTextColor.GOLD));
+            lore.add(text("Wear: " + Math.round(Math.min(1.0, wearValue) * 100) + "% (" + stageName(wearValue) + ")",
+                    burnt ? NamedTextColor.RED : NamedTextColor.YELLOW));
+            lore.add(text("Repairs: " + repairCount + " - max life " + Math.round(lifeFactor(repairCount) * 100) + "%",
+                    NamedTextColor.GRAY));
+            lore.add(text("Repair: craft with 2 copper ingots, a honeycomb", NamedTextColor.DARK_GRAY));
+            lore.add(text("and an amethyst shard. Upgrade: craft into a Mk1.", NamedTextColor.DARK_GRAY));
+            skinId = "generator_prototype";
+            // without the pack's skin the item looks as worn as the copper block
+            meta.setItemModel(stageMaterial(wearValue).getKey());
+        } else if (tier == Tier.MK2) {
+            meta.displayName(text("Redstone Generator Mk2", NamedTextColor.RED));
+            skinId = "generator_mk2";
+        } else {
+            meta.displayName(text("Redstone Generator Mk1", NamedTextColor.RED));
+            skinId = "generator";
+        }
+        if (!isZpm) {
+            lore.add(text("Zone radius up to " + lim.maxRadius() + ", "
+                    + (lim.powerCap() > 0 ? "max " + num(lim.powerCap()) + " energy/s" : "no power limit"), NamedTextColor.AQUA));
+        }
+        meta.lore(lore);
+        PersistentDataContainer pdc = meta.getPersistentDataContainer();
+        pdc.set(keyGen, PersistentDataType.BYTE, (byte) 1);
+        if (isZpm) {
+            pdc.set(keyZpm, PersistentDataType.BYTE, (byte) 1);
+            pdc.set(keySocket, PersistentDataType.BYTE, (byte) 1);
+        }
+        if (!isZpm && tier != Tier.MK1) pdc.set(keyTier, PersistentDataType.STRING, tierKey(tier));
+        if (tier == Tier.PROTOTYPE) {
+            pdc.set(keyWear, PersistentDataType.DOUBLE, Math.max(0.0, Math.min(1.0, wearValue)));
+            pdc.set(keyRepairs, PersistentDataType.INTEGER, repairCount);
+        }
+        pdc.set(keyFuel, PersistentDataType.INTEGER, fuel);
+        pdc.set(keyRadius, PersistentDataType.INTEGER, radius);
+        if (skinId != null) skin(meta, skinId);
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    private static String num(double v) {
+        return v == Math.floor(v) ? String.valueOf((long) v) : String.valueOf(v);
+    }
+
+    /** The tier of a generator item (MK1 for a ZPM or an item from before tiers). */
+    public Tier itemTier(ItemStack item) {
+        if (!isGeneratorItem(item) || isZpmItem(item)) return Tier.MK1;
+        String t = item.getItemMeta().getPersistentDataContainer().get(keyTier, PersistentDataType.STRING);
+        return "prototype".equals(t) ? Tier.PROTOTYPE : "mk2".equals(t) ? Tier.MK2 : Tier.MK1;
+    }
+
+    public boolean isPrototypeItem(ItemStack item) {
+        return isGeneratorItem(item) && itemTier(item) == Tier.PROTOTYPE;
+    }
+
+    public double itemWear(ItemStack item) {
+        return item.getItemMeta().getPersistentDataContainer().getOrDefault(keyWear, PersistentDataType.DOUBLE, 0.0);
+    }
+
+    public int itemRepairs(ItemStack item) {
+        return item.getItemMeta().getPersistentDataContainer().getOrDefault(keyRepairs, PersistentDataType.INTEGER, 0);
+    }
+
+    /**
+     * A repaired copy of a prototype item: one oxidation stage (25% wear) less, one more repair (which
+     * lowers its max life). Null if it isn't worn at all.
+     */
+    public ItemStack repairedPrototype(ItemStack proto) {
+        double w = itemWear(proto);
+        if (w <= 0.0) return null;
+        return createTierItem(Tier.PROTOTYPE, itemFuel(proto), itemRadius(proto), Math.max(0.0, w - 0.25), itemRepairs(proto) + 1);
     }
 
     /** With Aetherius Core: the item shows the same model as the skinned block. */
@@ -328,7 +525,8 @@ public final class GeneratorManager {
     }
 
     public boolean isGeneratorItem(ItemStack item) {
-        return item != null && item.getType() == BLOCK && item.hasItemMeta()
+        return item != null && (item.getType() == BLOCK || item.getType() == MK2_BLOCK || item.getType() == PROTOTYPE_ITEM)
+                && item.hasItemMeta()
                 && item.getItemMeta().getPersistentDataContainer().has(keyGen, PersistentDataType.BYTE);
     }
 
@@ -336,11 +534,11 @@ public final class GeneratorManager {
         return plugin;
     }
 
-    public boolean isMk2Item(ItemStack item) {
-        return isGeneratorItem(item) && item.getItemMeta().getPersistentDataContainer().has(keyMk2, PersistentDataType.BYTE);
+    public boolean isZpmItem(ItemStack item) {
+        return item != null && item.getType() == BLOCK && isGeneratorItem(item) && item.getItemMeta().getPersistentDataContainer().has(keyZpm, PersistentDataType.BYTE);
     }
 
-    /** Fuel and zone radius stored on a generator item (for the Mk1 -> Mk2 upgrade). */
+    /** Fuel and zone radius stored on a generator item (kept by the upgrades). */
     public int itemFuel(ItemStack item) {
         return item.getItemMeta().getPersistentDataContainer().getOrDefault(keyFuel, PersistentDataType.INTEGER, 0);
     }
@@ -349,18 +547,223 @@ public final class GeneratorManager {
         return item.getItemMeta().getPersistentDataContainer().getOrDefault(keyRadius, PersistentDataType.INTEGER, defaultRadius());
     }
 
-    // ---------- Mk2 ----------
-    /** How much of the Mk1's fuel the Mk2 burns for the same load (0.5 = half). */
-    public double mk2FuelMultiplier() {
-        return Math.max(0.05, Math.min(1.0, plugin.getConfig().getDouble("mk2.fuel-multiplier", 0.5)));
+    // ---------- tiers and limits ----------
+    public Tier tierOf(State s) {
+        return s == null ? Tier.MK1 : tiers.getOrDefault(s.id(), Tier.MK1);
     }
 
-    public boolean isMk2(State s) {
-        return s != null && mk2.contains(s.id());
+    public boolean isPrototype(State s) {
+        return s != null && !isZpm(s) && tierOf(s) == Tier.PROTOTYPE;
+    }
+
+    private static String tierKey(Tier t) {
+        return switch (t) {
+            case PROTOTYPE -> "prototype";
+            case MK2 -> "mk2";
+            default -> "mk1";
+        };
+    }
+
+    public Limits limits(State s) {
+        return limits(s != null && (isZpm(s) || isCore(s)) ? "zpm" : tierKey(tierOf(s)));
+    }
+
+    private Limits limitsById(int id) {
+        return limits(zpm.contains(id) || cores.contains(id) ? "zpm" : tierKey(tiers.getOrDefault(id, Tier.MK1)));
+    }
+
+    /** tiers.&lt;key&gt; from config.yml; the ZPM (station) has the Mk1's zone, no power cap and no tank. */
+    private Limits limits(String key) {
+        boolean proto = key.equals("prototype");
+        boolean mk2 = key.equals("mk2");
+        boolean isZpm = key.equals("zpm");
+        int dRadius = proto ? 10 : mk2 ? 300 : 150;
+        int dLinks = proto ? 4 : 0;
+        double dCap = proto ? 3.0 : mk2 || isZpm ? 0.0 : 15.0;
+        int dJump = proto ? 100 : mk2 ? 0 : isZpm ? 1000 : 250;
+        int dSlots = proto ? 3 : TANK_SLOTS;
+        String b = "tiers." + key + ".";
+        org.bukkit.configuration.file.FileConfiguration c = plugin.getConfig();
+        return new Limits(
+                Math.max(minRadius(), c.getInt(b + "max-radius", dRadius)),
+                Math.max(0, c.getInt(b + "max-links", dLinks)),
+                c.getBoolean(b + "pulse-links", !proto),
+                Math.max(0.0, c.getDouble(b + "power-cap", dCap)),
+                Math.max(0, c.getInt(b + "max-jump-energy", dJump)),
+                c.getBoolean(b + "transformer", !proto),
+                isZpm ? 0 : Math.max(1, Math.min(TANK_SLOTS, c.getInt(b + "tank-slots", dSlots))));
+    }
+
+    public int maxRadius(State s) {
+        return limits(s).maxRadius();
+    }
+
+    /** "Prototype Generator", "Generator Mk1", "Generator Mk2" or "Ancient ZPM Power Station". */
+    public String titleOf(State s) {
+        if (isZpm(s)) return "Ancient ZPM Power Station";
+        if (isCore(s)) return "ZPM";
+        return switch (tierOf(s)) {
+            case PROTOTYPE -> "Prototype Generator";
+            case MK2 -> "Generator Mk2";
+            default -> "Generator Mk1";
+        };
+    }
+
+    /** Fuel tank slots this generator can use (a prototype has fewer). */
+    public int tankSlots(int id) {
+        return limitsById(id).tankSlots();
+    }
+
+    /** Can this generator link that block? Null if yes, otherwise why not. */
+    public String linkRefusal(Block gen, Block target, boolean pulse) {
+        State s = read(gen);
+        Limits lim = limits(s);
+        if (isLinked(gen, target, pulse)) return null; // unlinking is always fine
+        if (pulse && !lim.pulseLinks()) return "The " + titleOf(s) + " can't pulse-link. Upgrade it to a Mk1.";
+        if (lim.maxLinks() > 0 && s.links().size() + s.pulseLinks().size() >= lim.maxLinks())
+            return "The " + titleOf(s) + " can link at most " + lim.maxLinks() + " blocks.";
+        return null;
+    }
+
+    public boolean isOverloaded(State s) {
+        return s != null && overloaded.contains(s.id());
+    }
+
+    // ---------- prototype wear ----------
+    private double lifetimeEnergy() {
+        return Math.max(1.0, plugin.getConfig().getDouble("tiers.prototype.lifetime-energy", 20000));
+    }
+
+    /** Share of the first life left after this many repairs (each repair takes repair-life-loss off). */
+    private double lifeFactor(int repairCount) {
+        double loss = Math.max(0.0, Math.min(0.9, plugin.getConfig().getDouble("tiers.prototype.repair-life-loss", 0.10)));
+        return Math.pow(1.0 - loss, Math.max(0, repairCount));
+    }
+
+    public double wearOf(int id) {
+        return wear.getOrDefault(id, 0.0);
+    }
+
+    public int repairsOf(int id) {
+        return repairs.getOrDefault(id, 0);
+    }
+
+    public int maxLifeOf(int id) {
+        return (int) Math.round(lifetimeEnergy() * lifeFactor(repairsOf(id)));
+    }
+
+    public boolean burntOut(State s) {
+        return isPrototype(s) && wearOf(s.id()) >= 1.0;
+    }
+
+    private static int stageIndex(double w) {
+        return Math.max(0, Math.min(3, (int) Math.floor(w * 4)));
+    }
+
+    static Material stageMaterial(double w) {
+        return PROTOTYPE_STAGES[stageIndex(w)];
+    }
+
+    public static String stageName(double w) {
+        return w >= 1.0 ? "Burnt out" : STAGE_NAMES[stageIndex(w)];
+    }
+
+    /** Makes a placed prototype show its stage (also undoes axe scraping or anything else that changed it). */
+    private void showStage(Location loc, double w) {
+        World world = loc.getWorld();
+        if (world == null || !world.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4) || moving.containsKey(loc)) return;
+        Block b = loc.getBlock();
+        Material want = stageMaterial(w);
+        if (isPrototypeMaterial(b.getType()) && b.getType() != want) b.setType(want, false);
+    }
+
+    /** A prototype delivered this much energy: it wears, oxidizes stage by stage, and burns out at 100%. */
+    private void addWear(Location loc, State s, int burned) {
+        if (burned <= 0 || !isPrototype(s)) return;
+        int id = s.id();
+        double before = wearOf(id);
+        double after = Math.min(1.0, before + burned / (lifetimeEnergy() * lifeFactor(repairsOf(id))));
+        wear.put(id, after);
+        dirty = true;
+        World w = loc.getWorld();
+        if (w == null) return;
+        Location fx = loc.clone().add(0.5, 1.1, 0.5);
+        if (stageIndex(after) != stageIndex(before) && after < 1.0) {
+            showStage(loc, after);
+            w.spawnParticle(Particle.WAX_OFF, fx, 12, 0.4, 0.3, 0.4, 0.0);
+            w.playSound(loc, Sound.BLOCK_COPPER_BREAK, 0.8f, 0.8f);
+        }
+        if (before < 0.9 && after >= 0.9 && after < 1.0) {
+            tellNear(loc, "Prototype Generator #" + id + " is almost worn out (90%). Repair it soon.", NamedTextColor.GOLD);
+        }
+        if (before < 1.0 && after >= 1.0) {
+            showStage(loc, after);
+            w.spawnParticle(Particle.LARGE_SMOKE, fx, 20, 0.3, 0.3, 0.3, 0.02);
+            w.playSound(loc, Sound.BLOCK_FIRE_EXTINGUISH, 1f, 0.6f);
+            tellNear(loc, "Prototype Generator #" + id + " burnt out. Repair it (craft it with 2 copper ingots, "
+                    + "a honeycomb and an amethyst shard) or upgrade it to a Mk1.", NamedTextColor.RED);
+        }
+    }
+
+    /** A message to the players near a generator. */
+    private void tellNear(Location loc, String msg, NamedTextColor color) {
+        World w = loc.getWorld();
+        if (w == null) return;
+        for (Player p : w.getPlayers()) {
+            if (p.getLocation().distanceSquared(loc) <= 32 * 32) p.sendMessage(Component.text(msg, color));
+        }
+    }
+
+    private void forget(int id) {
+        zpm.remove(id);
+        cores.remove(id);
+        refunds.remove(id);
+        tiers.remove(id);
+        wear.remove(id);
+        repairs.remove(id);
+        overloaded.remove(id);
+    }
+
+    /** The most energy one draw (a Gate dial) may take from this generator's network. MAX_VALUE = no limit. */
+    private int jumpLimit(Location loc) {
+        int best = jumpOf(limits(generators.get(loc)));
+        for (Location l : suppliers(loc)) best = Math.max(best, jumpOf(limits(generators.get(l))));
+        return best;
+    }
+
+    private static int jumpOf(Limits l) {
+        return l.maxJump() <= 0 ? Integer.MAX_VALUE : l.maxJump();
+    }
+
+    // ---------- Ancient ZPM Power Station and its ZPM ----------
+    /** How much charge a station takes from its ZPM per unit of energy it gives (0.5 = half). */
+    public double stationDrain() {
+        return drain("zpm.drain.ancient-station", plugin.getConfig().getDouble("mk2.fuel-multiplier", 0.5));
+    }
+
+    private double drain(String key, double def) {
+        return Math.max(0.05, Math.min(100.0, plugin.getConfig().getDouble(key, def)));
+    }
+
+    /** Is this an Ancient ZPM Power Station? */
+    public boolean isZpm(State s) {
+        return s != null && zpm.contains(s.id());
+    }
+
+    /** Is this a bare ZPM inside another plugin's block (a Gate's DHD)? */
+    public boolean isCore(State s) {
+        return s != null && cores.contains(s.id());
     }
 
     private double burnMultiplier(State s) {
-        return isMk2(s) ? mk2FuelMultiplier() : 1.0;
+        return isZpm(s) ? stationDrain() : isCore(s) ? drain("zpm.drain.dhd", 1.0) : 1.0;
+    }
+
+    /** Why this generator can't be switched on: what it's missing. */
+    public String noFuelMessage(State s) {
+        if (!isZpm(s)) return "No fuel. Put amethyst in the tank first.";
+        return hasZpm(s) ? "Its ZPM is depleted. Replace it with a charged one."
+                : "No ZPM. Place one on top of the station's piston.";
     }
 
     private static boolean isLiftPiston(Block b, boolean extended) {
@@ -373,9 +776,9 @@ public final class GeneratorManager {
                 && h.getFacing() == BlockFace.UP;
     }
 
-    /** The lift piston under a generator: right under it (down), or under its piston head (up). Null if none. */
-    public Block liftPiston(Block gen) {
-        Block below = gen.getRelative(BlockFace.DOWN);
+    /** The lift piston under a block: right under it (down), or under its piston head (up). Null if none. */
+    private static Block liftPiston(Block top) {
+        Block below = top.getRelative(BlockFace.DOWN);
         if (isLiftPiston(below, false)) return below;
         if (isLiftHead(below)) {
             Block piston = below.getRelative(BlockFace.DOWN);
@@ -384,72 +787,324 @@ public final class GeneratorManager {
         return null;
     }
 
-    /** The Mk2 generator this lift piston or piston head belongs to, or null. */
-    public Block mk2OfLift(Block b) {
-        Block piston = null;
-        if (isLiftPiston(b, false) || isLiftPiston(b, true)) piston = b;
-        else if (isLiftHead(b)) piston = b.getRelative(BlockFace.DOWN);
-        if (piston == null) return null;
-        for (int up = 1; up <= 2; up++) {
-            Block gen = piston.getRelative(BlockFace.UP, up);
-            if (isGenerator(gen) && isMk2(read(gen)) && piston.equals(liftPiston(gen))) return gen;
+    public boolean isStation(Block b) {
+        return isStationMaterial(b.getType()) && isZpm(generators.get(b.getLocation()));
+    }
+
+    /** The station this block is part of - its piston, its piston head or the ZPM plugged into it - or null. */
+    public Block stationOf(Block b) {
+        if (isStation(b)) return b;
+        if (isLiftHead(b)) {
+            Block below = b.getRelative(BlockFace.DOWN);
+            return isStation(below) ? below : null;
         }
+        Location st = isPlacedZpm(b) ? stationUnder(b.getLocation()) : null;
+        return st == null ? null : st.getBlock();
+    }
+
+    /** The generator a click on this block means: a station for any of its parts, otherwise the block itself. */
+    public Block generatorPart(Block b) {
+        Block st = stationOf(b);
+        return st != null ? st : b;
+    }
+
+    /** A placed ZPM, plugged in or not. */
+    public boolean isPlacedZpm(Block b) {
+        return b.getType() == BLOCK && zpms.containsKey(b.getLocation());
+    }
+
+    private Location stationUnder(Location core) {
+        for (Map.Entry<Location, Location> e : plugged.entrySet()) if (e.getValue().equals(core)) return e.getKey();
         return null;
     }
 
-    /** Off or out of fuel: the piston pushes the generator up. Running: it pulls it back down. */
-    private void updateLift(Location loc, State s) {
-        Block piston = liftPiston(loc.getBlock());
-        if (piston == null) return;
-        setPowerSpot(loc.getWorld(), BlockPos.of(piston), !running(loc, s));
+    /** Is there a ZPM on this station (charged or not)? */
+    public boolean hasZpm(State station) {
+        for (Location l : plugged.keySet()) {
+            State s = generators.get(l);
+            if (s != null && s.id() == station.id()) return true;
+        }
+        return false;
     }
 
-    /** Takes away a Mk2's lift: its hidden redstone block, piston head and piston. */
-    public void removeLift(Block gen) {
-        Block piston = liftPiston(gen);
-        if (piston == null) return;
-        setPowerSpot(gen.getWorld(), BlockPos.of(piston), false);
-        Block head = piston.getRelative(BlockFace.UP);
-        if (isLiftHead(head)) head.setType(Material.AIR, false);
-        piston.setType(Material.AIR, false);
-    }
-
-    /** Is there room for a Mk2 placed here (the generator goes on the block above)? */
-    public boolean mk2Fits(Block at) {
-        if (at.getY() + 1 >= at.getWorld().getMaxHeight()) return false;
-        Block gen = at.getRelative(BlockFace.UP);
-        return gen.getType().isAir() || gen.isReplaceable();
+    /** Charge of a placed ZPM. */
+    public int chargeOf(Block core) {
+        Location st = stationUnder(core.getLocation());
+        State s = st == null ? null : generators.get(st);
+        return s != null ? s.fuel() : zpms.getOrDefault(core.getLocation(), 0);
     }
 
     /**
-     * Builds a Mk2 from its item: the sticky piston (facing up) at the placed spot and the generator on top.
-     * False if there's no room above.
+     * A ZPM item was placed here: it's a ZPM block now, and if it stands on a free station it's plugged in and
+     * the station starts. Returns the station it went into, or null.
      */
-    public boolean placeMk2(Block at, ItemStack item) {
-        if (!mk2Fits(at)) return false;
-        Block gen = at.getRelative(BlockFace.UP);
+    public Block placeCore(Block at, ItemStack item) {
+        zpms.put(at.getLocation(), itemCharge(item));
+        Block station = liftPiston(at);
+        if (station == null || !isStation(station) || plugged.containsKey(station.getLocation())) {
+            save();
+            return null;
+        }
+        plug(station, at);
+        return station;
+    }
+
+    private void plug(Block station, Block core) {
+        int charge = zpms.getOrDefault(core.getLocation(), 0);
+        plugged.put(station.getLocation(), core.getLocation());
+        write(station, read(station).withFuel(charge));
+        if (charge > 0) setActive(station, true);
+        save();
+    }
+
+    /** The ZPM leaves its station, taking the charge that is left with it. The station switches off. */
+    private void unplug(Location station) {
+        Location core = plugged.remove(station);
+        State s = generators.get(station);
+        if (core == null || s == null) return;
+        zpms.put(core, s.fuel());
+        Block b = station.getBlock();
+        setActive(b, false);
+        write(b, read(b).withFuel(0));
+        lastLoad.remove(s.id());
+        lastDemand.remove(s.id());
+        drainCarry.remove(s.id());
+    }
+
+    /** Takes a placed ZPM away and returns its item. The block itself is left for the caller. */
+    public ItemStack takeCore(Block core) {
+        Location st = stationUnder(core.getLocation());
+        if (st != null) unplug(st);
+        Integer charge = zpms.remove(core.getLocation());
+        save();
+        return createCore(charge == null ? 0 : charge);
+    }
+
+    /** Switched off with a ZPM on it: the piston pushes it up. Running or empty: the piston is down. */
+    private void updateLift(Location loc, State s) {
+        setPowerSpot(loc.getWorld(), BlockPos.of(loc.getBlock()), plugged.containsKey(loc) && !running(loc, s));
+    }
+
+    /** Takes a station's blocks away: its hidden redstone block, piston head and piston. */
+    private void removeLift(Block station) {
+        setPowerSpot(station.getWorld(), BlockPos.of(station), false);
+        Block head = station.getRelative(BlockFace.UP);
+        if (isLiftHead(head)) head.setType(Material.AIR, false);
+        station.setType(Material.AIR, false);
+    }
+
+    /** A station item from before the ZPM block: it was paid for with a whole generator, so it comes with a ZPM. */
+    public boolean isOldStationItem(ItemStack item) {
+        return isZpmItem(item) && !item.getItemMeta().getPersistentDataContainer().has(keySocket, PersistentDataType.BYTE);
+    }
+
+    /** Is there room for a ZPM on a station placed here? */
+    public boolean zpmFits(Block at) {
+        if (at.getY() + 1 >= at.getWorld().getMaxHeight()) return false;
+        Block top = at.getRelative(BlockFace.UP);
+        return top.getType().isAir() || top.isReplaceable();
+    }
+
+    /** Builds a station from its item: the sticky piston, facing up (and a ZPM on it for an old station item). */
+    public void placeStation(Block at, ItemStack item) {
         org.bukkit.block.data.type.Piston data = (org.bukkit.block.data.type.Piston) Material.STICKY_PISTON.createBlockData();
         data.setFacing(BlockFace.UP);
         data.setExtended(false);
         at.setBlockData(data, false);
-        gen.setType(BLOCK, false);
-        register(gen, item);
+        register(at, item);
+        if (!isOldStationItem(item) || !zpmFits(at)) return;
+        List<ItemStack> back = shards(itemFuel(item));
+        if (!back.isEmpty()) refunds.put(read(at).id(), back);
+        Block top = at.getRelative(BlockFace.UP);
+        top.setType(BLOCK, false);
+        zpms.put(top.getLocation(), maxCharge());
+        plug(at, top);
+    }
+
+    /** Fuel that was already burning, as amethyst shards. */
+    private List<ItemStack> shards(int fuel) {
+        int n = fuel / Math.max(1, fuelValue(new ItemStack(Material.AMETHYST_SHARD)));
+        List<ItemStack> out = new ArrayList<>();
+        for (; n > 0; n -= 64) out.add(new ItemStack(Material.AMETHYST_SHARD, Math.min(64, n)));
+        return out;
+    }
+
+    /** Gives the player what this station (or a DHD's old one) held when it still ran on amethyst. */
+    public void giveRefund(Player p, State s) {
+        List<ItemStack> back = refunds.remove(s.id());
+        if (back == null) return;
+        for (ItemStack it : back) {
+            p.getInventory().addItem(it).values().forEach(left -> p.getWorld().dropItemNaturally(p.getLocation(), left));
+        }
+        p.sendMessage(Component.text("ZPM stations run on a ZPM now instead of amethyst. This one got a full ZPM, "
+                + "and you got back what was stored in it.", NamedTextColor.GOLD));
+        save();
+    }
+
+    /** A station saved before the ZPM block was known by its generator block: where its piston is (or the same place). */
+    public BlockPos stationMovedFrom(World w, BlockPos pos) {
+        Location to = movedStations.get(new Location(w, pos.x(), pos.y(), pos.z()));
+        return to == null ? pos : BlockPos.of(to.getBlock());
+    }
+
+    /**
+     * Data from before the ZPM block: a station was saved as the generator on its piston and ran on amethyst.
+     * Its generator becomes a full ZPM, and the crystals are kept for whoever opens or breaks it.
+     */
+    private void convertOldStations() {
+        for (Map.Entry<Location, State> e : new ArrayList<>(generators.entrySet())) {
+            State s = e.getValue();
+            if (!isZpm(s)) continue;
+            Location top = e.getKey();
+            Block piston = liftPiston(top.getBlock());
+            generators.remove(top);
+            zpms.put(top, maxCharge());
+            List<ItemStack> back = oldFuel(s);
+            Block below = top.getBlock().getRelative(BlockFace.DOWN);
+            if (piston == null && below.getType().isAir()) { // its piston is gone: put it back
+                org.bukkit.block.data.type.Piston data = (org.bukkit.block.data.type.Piston) Material.STICKY_PISTON.createBlockData();
+                data.setFacing(BlockFace.UP);
+                below.setBlockData(data, false);
+                piston = below;
+            }
+            if (piston == null) { // and something else is there: the ZPM stays where it is, the rest drops on top
+                plugin.getLogger().warning("ZPM station #" + s.id() + " at " + top + " has no piston any more: only its ZPM is left.");
+                back.add(createZpmItem(s.radius()));
+                leaveTransformer(s.id());
+                forget(s.id());
+                World w = top.getWorld(); // once the chunk and its entities are really there
+                w.addPluginChunkTicket(top.getBlockX() >> 4, top.getBlockZ() >> 4, plugin);
+                Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                    // laid down without the usual hop, so nothing rolls off
+                    back.forEach(it -> w.dropItem(top.clone().add(0.5, 1.1, 0.5), it, i -> i.setVelocity(new org.bukkit.util.Vector())));
+                    Bukkit.getScheduler().runTaskLater(plugin, () ->
+                            w.removePluginChunkTicket(top.getBlockX() >> 4, top.getBlockZ() >> 4, plugin), 20L);
+                }, 60L);
+                continue;
+            }
+            Location at = piston.getLocation();
+            generators.put(at, s.withFuel(maxCharge()));
+            plugged.put(at, top);
+            // panels may know it by either height of its lift
+            movedStations.put(at.clone().add(0, 1, 0), at);
+            movedStations.put(at.clone().add(0, 2, 0), at);
+            if (!back.isEmpty()) refunds.put(s.id(), back);
+        }
+        for (Map.Entry<Location, State> e : hosted.entrySet()) { // a station in a DHD: a ZPM, and the station back
+            State s = e.getValue();
+            if (!isZpm(s)) continue;
+            List<ItemStack> back = oldFuel(s);
+            back.add(createZpmItem(s.radius()));
+            zpm.remove(s.id());
+            cores.add(s.id());
+            refunds.put(s.id(), back);
+            e.setValue(s.withFuel(maxCharge()));
+        }
+    }
+
+    private List<ItemStack> oldFuel(State s) {
+        List<ItemStack> back = shards(s.fuel());
+        ItemStack[] t = tanks.remove(s.id());
+        if (t != null) for (ItemStack st : t) if (st != null && !st.getType().isAir()) back.add(st);
+        return back;
+    }
+
+    /** Placed ZPMs whose block is gone (in a loaded chunk, not being moved) are forgotten, with their charge. */
+    private void dropVanishedZpms() {
+        for (Location l : new ArrayList<>(zpms.keySet())) {
+            World w = l.getWorld();
+            if (w == null || !w.isChunkLoaded(l.getBlockX() >> 4, l.getBlockZ() >> 4) || moving.containsKey(l)) continue;
+            Material m = l.getBlock().getType();
+            if (m == BLOCK || m == Material.MOVING_PISTON) continue;
+            Location st = stationUnder(l);
+            if (st != null) unplug(st);
+            zpms.remove(l);
+            dirty = true;
+        }
+    }
+
+    /** The last charge is gone: the ZPM cracks. */
+    private void depleted(Location station, State s) {
+        Location core = plugged.get(station);
+        World w = station.getWorld();
+        if (core == null || w == null) return;
+        w.spawnParticle(Particle.LARGE_SMOKE, core.clone().add(0.5, 1.1, 0.5), 20, 0.3, 0.3, 0.3, 0.02);
+        w.playSound(core, Sound.BLOCK_GLASS_BREAK, 1f, 0.6f);
+        tellNear(station, "The ZPM of station #" + s.id() + " is depleted.", NamedTextColor.RED);
+    }
+
+    // ---------- ZPM power for Gates (any distance at a capped price) ----------
+    /** The charged ZPM that can power something in this box: inside its own block, or on a station covering it. */
+    private Location zpmPayer(World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                              Predicate<Block> linkMatch) {
+        if (world == null) return null;
+        Location host = hostedPayer(world, linkMatch);
+        if (host != null && isCore(hosted.get(host))) return host;
+        Location best = null;
+        for (Map.Entry<Location, State> e : generators.entrySet()) {
+            Location loc = e.getKey();
+            if (!world.equals(loc.getWorld()) || !running(loc, e.getValue())
+                    || !covers(loc, e.getValue().radius(), minX, minY, minZ, maxX, maxY, maxZ)) continue;
+            for (Location l : suppliers(loc)) { // itself, or everyone on its transformer
+                State st = generators.get(l);
+                if (isZpm(st) && (best == null || effectiveEnergy(st) > effectiveEnergy(generators.get(best)))) best = l;
+            }
+        }
+        return best;
+    }
+
+    /** Energy left in the ZPM that can power something in this box (-1 = no ZPM powers it). */
+    public int zpmEnergy(World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                         Predicate<Block> linkMatch) {
+        Location l = zpmPayer(world, minX, minY, minZ, maxX, maxY, maxZ, linkMatch);
+        return l == null ? -1 : effectiveEnergy(hosted.containsKey(l) ? hosted.get(l) : generators.get(l));
+    }
+
+    /** Takes this much energy from that ZPM alone. False - and nothing taken - if it hasn't got that much. */
+    public boolean drawZpmEnergy(World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                                 int amount, Predicate<Block> linkMatch) {
+        Location l = zpmPayer(world, minX, minY, minZ, maxX, maxY, maxZ, linkMatch);
+        if (l == null || effectiveEnergy(hosted.containsKey(l) ? hosted.get(l) : generators.get(l)) < amount) return false;
+        if (amount > 0) takeEnergy(l, amount);
+        dirty = true;
         return true;
     }
 
     // ---------- generator block ----------
     public boolean isGenerator(Block block) {
-        return block.getType() == BLOCK && generators.containsKey(block.getLocation());
+        State s = generators.get(block.getLocation());
+        return s != null && (isZpm(s) ? isStationMaterial(block.getType()) : isGenMaterial(block.getType()));
     }
 
     public void register(Block block, ItemStack item) {
+        State s = newState(item);
+        generators.put(block.getLocation(), s);
+        if (tiers.get(s.id()) == Tier.PROTOTYPE) block.setType(stageMaterial(wearOf(s.id())), false);
+        save();
+    }
+
+    /** A new generator (with its own id) from a generator item: its tier, fuel, zone radius and wear. */
+    private State newState(ItemStack item) {
         PersistentDataContainer pdc = item.getItemMeta().getPersistentDataContainer();
         int fuel = pdc.getOrDefault(keyFuel, PersistentDataType.INTEGER, 0);
         int radius = pdc.getOrDefault(keyRadius, PersistentDataType.INTEGER, defaultRadius());
         int id = nextId++;
-        if (pdc.has(keyMk2, PersistentDataType.BYTE)) mk2.add(id);
-        generators.put(block.getLocation(), new State(id, fuel, false, radius, Set.of(), Set.of(), Map.of()));
-        save();
+        if (isCoreItem(item)) {
+            cores.add(id);
+            fuel = itemCharge(item);
+        } else if (pdc.has(keyZpm, PersistentDataType.BYTE)) {
+            zpm.add(id);
+            fuel = 0; // only a ZPM powers it
+        } else {
+            Tier tier = itemTier(item);
+            if (tier != Tier.MK1) tiers.put(id, tier);
+            if (tier == Tier.PROTOTYPE) {
+                wear.put(id, itemWear(item));
+                repairs.put(id, itemRepairs(item));
+            }
+        }
+        radius = Math.min(radius, limitsById(id).maxRadius()); // a downgrade never keeps a bigger zone
+        return new State(id, fuel, false, radius, Set.of(), Set.of(), Map.of());
     }
 
     /** Removes the generator, switches its linked blocks off and drops the fuel in its tank. */
@@ -460,7 +1115,7 @@ public final class GeneratorManager {
         for (BlockPos pos : s.links()) releaseTarget(w, pos);
         dropTank(block.getLocation(), s.id());
         leaveTransformer(s.id());
-        mk2.remove(s.id());
+        forget(s.id());
         save();
     }
 
@@ -475,6 +1130,7 @@ public final class GeneratorManager {
     }
 
     public void setActive(Block gen, boolean active) {
+        if (active) overloaded.remove(read(gen).id());
         State ns = read(gen).withActive(active);
         write(gen, ns);
         applyLinks(gen.getWorld(), ns, false);
@@ -482,8 +1138,9 @@ public final class GeneratorManager {
     }
 
     /** Changes the radius and drops (and switches off) links that fall outside the new zone. */
-    public void setRadius(Block gen, int radius) {
+    public void setRadius(Block gen, int wanted) {
         State s = read(gen);
+        int radius = Math.max(minRadius(), Math.min(wanted, maxRadius(s)));
         World w = gen.getWorld();
         Set<BlockPos> keep = new HashSet<>();
         Set<BlockPos> drop = new HashSet<>();
@@ -522,6 +1179,8 @@ public final class GeneratorManager {
     }
 
     public boolean hasFuel(State s) {
+        if (burntOut(s)) return false; // a burnt-out prototype can't run until it's repaired
+        if (isZpm(s)) return s.fuel() > 0;
         return s.fuel() > 0 || tankSeconds(s.id()) > 0;
     }
 
@@ -542,6 +1201,7 @@ public final class GeneratorManager {
 
     /** A normal click on one tank slot while holding "cursor". Returns what the cursor holds afterwards (null = empty). */
     public ItemStack clickSlot(int id, int slot, ItemStack cursor, boolean right) {
+        if (slot >= tankSlots(id)) return cursor; // a prototype's tank is smaller
         ItemStack[] t = tank(id);
         ItemStack cur = t[slot];
         boolean cursorEmpty = cursor == null || cursor.getType().isAir();
@@ -608,7 +1268,8 @@ public final class GeneratorManager {
         ItemStack[] t = tank(id);
         int limit = slotLimit(stack);
         int remaining = stack.getAmount();
-        for (int i = 0; i < TANK_SLOTS && remaining > 0; i++) {
+        int slots = tankSlots(id);
+        for (int i = 0; i < slots && remaining > 0; i++) {
             ItemStack cur = t[i];
             if (cur != null && cur.isSimilar(stack)) {
                 int add = Math.min(remaining, limit - cur.getAmount());
@@ -618,7 +1279,7 @@ public final class GeneratorManager {
                 }
             }
         }
-        for (int i = 0; i < TANK_SLOTS && remaining > 0; i++) {
+        for (int i = 0; i < slots && remaining > 0; i++) {
             if (t[i] == null || t[i].getType().isAir()) {
                 int add = Math.min(remaining, limit);
                 if (add <= 0) break;
@@ -631,6 +1292,150 @@ public final class GeneratorManager {
         int inserted = stack.getAmount() - remaining;
         if (inserted > 0) dirty = true;
         return inserted;
+    }
+
+    // ---------- hosted generators (inside another plugin's block, e.g. The Gate's DHD) ----------
+    /**
+     * A generator that sits inside a block of another plugin instead of being placed. It keeps its tier, tank
+     * and wear, but has no zone, links, idle load or on/off switch: it only pays for what is wired to its host
+     * block (a consumer whose linkMatch accepts that block).
+     */
+    public State hostedAt(Location loc) {
+        return hosted.get(loc);
+    }
+
+    /** Which blocks can be hosts. One that stops being a host (a broken DHD) drops its generator. */
+    public void registerHost(Predicate<Block> isHost) {
+        hostCheck = isHost;
+    }
+
+    /** Puts one generator of this item into the block. False if it isn't a generator or there is one already. */
+    public boolean insertHosted(Block host, ItemStack item) {
+        if (!isHostable(item) || hosted.containsKey(host.getLocation())) return false;
+        hosted.put(host.getLocation(), newState(item).withActive(true));
+        save();
+        return true;
+    }
+
+    /** Takes the generator out of the block: its item first, then what was in its tank. Empty if there is none. */
+    public List<ItemStack> removeHosted(Block host) {
+        Location loc = host.getLocation();
+        State s = hosted.remove(loc);
+        List<ItemStack> out = new ArrayList<>();
+        if (s == null) return out;
+        out.add(itemOf(s));
+        ItemStack[] t = tanks.remove(s.id());
+        if (t != null) {
+            for (ItemStack st : t) if (st != null && !st.getType().isAir()) out.add(st);
+        }
+        out.addAll(refunds.getOrDefault(s.id(), List.of()));
+        lastLoad.remove(s.id());
+        drainCarry.remove(s.id());
+        hostMissing.remove(loc);
+        forget(s.id());
+        save();
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            if (p.getOpenInventory().getTopInventory().getHolder(false) instanceof GeneratorGui g
+                    && g.hosted() && g.location().equals(loc)) p.closeInventory();
+        }
+        return out;
+    }
+
+    /** The menu icon of the generator in this block (not a usable generator item), or null if there is none. */
+    public ItemStack hostedIcon(Block host) {
+        State s = hosted.get(host.getLocation());
+        if (s == null) return null;
+        ItemStack icon = itemOf(s);
+        ItemMeta meta = icon.getItemMeta();
+        PersistentDataContainer pdc = meta.getPersistentDataContainer();
+        for (NamespacedKey k : new ArrayList<>(pdc.getKeys())) pdc.remove(k);
+        List<Component> lore = new ArrayList<>();
+        if (isCore(s)) {
+            if (hasFuel(s)) skin(meta, "zpm_station_on"); // plugged in: it glows
+            lore.add(text(chargeText(s.fuel()), hasFuel(s) ? NamedTextColor.GREEN : NamedTextColor.RED));
+            if (hasFuel(s)) lore.add(text("Dials any gate, however far", NamedTextColor.AQUA));
+            lore.add(text("Right-click: details", NamedTextColor.GRAY));
+            lore.add(text("Left-click: take it out", NamedTextColor.GRAY));
+            meta.lore(lore);
+            icon.setItemMeta(meta);
+            return icon;
+        }
+        lore.add(text("Energy: " + effectiveEnergy(s), hasFuel(s) ? NamedTextColor.GREEN : NamedTextColor.RED));
+        int jump = limits(s).maxJump();
+        lore.add(text("Gate jumps: " + (jump > 0 ? "up to " + jump + " energy" : "no limit"), NamedTextColor.AQUA));
+        if (isPrototype(s)) {
+            lore.add(text("Wear: " + Math.round(Math.min(1.0, wearOf(s.id())) * 100) + "%", NamedTextColor.YELLOW));
+        }
+        lore.add(text("Right-click: crystals", NamedTextColor.GRAY));
+        lore.add(text("Left-click: take it out", NamedTextColor.GRAY));
+        meta.lore(lore);
+        icon.setItemMeta(meta);
+        return icon;
+    }
+
+    /** True if the generator in this block has energy (it's always switched on). */
+    public boolean hostedRuns(Block host) {
+        State s = hosted.get(host.getLocation());
+        return s != null && hasFuel(s);
+    }
+
+    private ItemStack itemOf(State s) {
+        return isCore(s) ? createCore(s.fuel()) : isZpm(s) ? createZpmItem(s.radius())
+                : createTierItem(tierOf(s), s.fuel(), s.radius(), wearOf(s.id()), repairsOf(s.id()));
+    }
+
+    /** The hosted generator with energy whose host block matches linkMatch (null if none). */
+    private Location hostedPayer(World world, Predicate<Block> linkMatch) {
+        if (linkMatch == null) return null;
+        for (Map.Entry<Location, State> e : hosted.entrySet()) {
+            Location l = e.getKey();
+            if (!world.equals(l.getWorld()) || !world.isChunkLoaded(l.getBlockX() >> 4, l.getBlockZ() >> 4)) continue;
+            if (hasFuel(e.getValue()) && linkMatch.test(l.getBlock())) return l;
+        }
+        return null;
+    }
+
+    /** Energy a hosted generator can give in one draw. */
+    private int hostedEnergy(Location loc) {
+        State s = hosted.get(loc);
+        return Math.min(effectiveEnergy(s), jumpOf(limits(s)));
+    }
+
+    /** Once a second: hosted generators pay their load; the ones whose host block is gone drop out. */
+    private void tickHosted(Map<Location, Double> external) {
+        for (Location loc : new ArrayList<>(hosted.keySet())) {
+            State s = hosted.get(loc);
+            World w = loc.getWorld();
+            if (w == null || !w.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) continue;
+            if (hostCheck != null && !isHost(loc.getBlock())) {
+                // wait a little: the other plugin may just be reloading its data
+                if (hostMissing.merge(loc, 1, Integer::sum) >= 10) {
+                    for (ItemStack st : removeHosted(loc.getBlock())) {
+                        w.dropItemNaturally(loc.clone().add(0.5, 0.5, 0.5), st);
+                    }
+                }
+                continue;
+            }
+            hostMissing.remove(loc);
+            double pay = external.getOrDefault(loc, 0.0) * burnMultiplier(s);
+            lastLoad.put(s.id(), pay);
+            double carry = drainCarry.getOrDefault(s.id(), 0.0) + pay;
+            int need = (int) Math.floor(carry);
+            drainCarry.put(s.id(), carry - need);
+            if (need > 0) {
+                burnRaw(loc, need);
+                dirty = true;
+            }
+        }
+    }
+
+    private boolean isHost(Block b) {
+        try {
+            return hostCheck.test(b);
+        } catch (RuntimeException ex) {
+            plugin.getLogger().log(Level.WARNING, "Host block check failed", ex);
+            return true; // never throw a generator out because of an error
+        }
     }
 
     // ---------- hoppers ----------
@@ -647,7 +1452,7 @@ public final class GeneratorManager {
             World w = loc.getWorld();
             if (w == null || !w.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) continue;
             Block gen = loc.getBlock();
-            if (gen.getType() != BLOCK) continue;
+            if (!isGenMaterial(gen.getType())) continue;
             for (BlockFace face : new BlockFace[]{BlockFace.UP, BlockFace.NORTH, BlockFace.SOUTH,
                     BlockFace.EAST, BlockFace.WEST}) {
                 Block hb = gen.getRelative(face);
@@ -673,6 +1478,10 @@ public final class GeneratorManager {
     private void dropTank(Location loc, int id) {
         ItemStack[] t = tanks.remove(id);
         World w = loc.getWorld();
+        List<ItemStack> back = refunds.remove(id);
+        if (back != null && w != null) {
+            for (ItemStack st : back) w.dropItemNaturally(loc.clone().add(0.5, 0.5, 0.5), st);
+        }
         if (t == null || w == null) return;
         for (ItemStack st : t) {
             if (st != null && !st.getType().isAir()) {
@@ -771,6 +1580,7 @@ public final class GeneratorManager {
             save();
             return TransformerLink.UNLINKED;
         }
+        if (!limits(s).transformer()) return TransformerLink.NOT_ALLOWED;
         Location other = transformerOf(s.id());
         if (other != null) return TransformerLink.OTHER_TRANSFORMER;
         if (!inTransformerRange(transformer, gen.getLocation())) return TransformerLink.OUT_OF_RANGE;
@@ -841,7 +1651,8 @@ public final class GeneratorManager {
 
     /** Has fuel itself, or is carried by a running generator on its transformer. */
     public boolean hasEnergy(Location gen, State s) {
-        return hasFuel(s) || !suppliers(gen).isEmpty();
+        // a station without a charged ZPM is just a piston: nobody carries it
+        return hasFuel(s) || (!isZpm(s) && !suppliers(gen).isEmpty());
     }
 
     /** Energy this generator can draw on: its own, or its whole network's. */
@@ -855,7 +1666,7 @@ public final class GeneratorManager {
         return Math.max(total, effectiveEnergy(s));
     }
 
-    /** Energy a generator can deliver: its fuel, worth more in a Mk2 (it burns less per unit of energy). */
+    /** Energy a generator can deliver: its fuel, worth more in a ZPM station (it takes less charge per unit of energy). */
     private int effectiveEnergy(State s) {
         return (int) Math.floor((s.fuel() + tankSeconds(s.id())) / burnMultiplier(s));
     }
@@ -879,7 +1690,9 @@ public final class GeneratorManager {
      * pay their own load.
      */
     private Map<Location, Double> shareLoads(Map<Location, Double> demand) {
+        overloadNow.clear();
         Map<Location, Double> pay = new HashMap<>(demand);
+        Set<Location> shared = new HashSet<>();
         for (Map.Entry<Location, Transformer> te : transformers.entrySet()) {
             Location tl = te.getKey();
             Transformer t = te.getValue();
@@ -889,6 +1702,7 @@ public final class GeneratorManager {
                 if (l != null && demand.containsKey(l) && connected(tl, l)) running.add(l);
             }
             if (running.size() < 2) continue;
+            shared.addAll(running);
             double total = 0;
             List<Location> fueled = new ArrayList<>();
             for (Location l : running) {
@@ -897,22 +1711,55 @@ public final class GeneratorManager {
                 if (hasFuel(generators.get(l))) fueled.add(l);
             }
             if (fueled.isEmpty()) continue; // all dry: they switch off
-            if (t.sequential()) {
-                pay.put(fueled.get(0), total);
+            double capacity = 0;
+            for (Location l : fueled) capacity += capOf(l);
+            if (total > capacity + 1e-9) { // more than all of them together can give: the whole network trips
+                overloadNow.addAll(running);
                 continue;
             }
-            double energySum = 0;
-            for (Location l : fueled) {
-                State st = generators.get(l);
-                energySum += st.fuel() + tankSeconds(st.id());
+            if (t.sequential()) { // the first one gives all it can, the next one the rest...
+                double left = total;
+                for (Location l : fueled) {
+                    double give = Math.min(left, capOf(l));
+                    pay.put(l, give);
+                    left -= give;
+                    if (left <= 1e-9) break;
+                }
+                continue;
             }
-            for (Location l : fueled) {
-                State st = generators.get(l);
-                double share = energySum <= 0 ? 1.0 / fueled.size() : (st.fuel() + tankSeconds(st.id())) / energySum;
-                pay.put(l, total * share);
+            // balanced: by energy left, but never more than a generator's power cap
+            List<Location> open = new ArrayList<>(fueled);
+            double left = total;
+            for (int round = 0; round < fueled.size() + 1 && left > 1e-9 && !open.isEmpty(); round++) {
+                double energySum = 0;
+                for (Location l : open) energySum += effectiveEnergy(generators.get(l));
+                double given = 0;
+                List<Location> full = new ArrayList<>();
+                for (Location l : open) {
+                    double share = energySum <= 0 ? left / open.size()
+                            : left * effectiveEnergy(generators.get(l)) / energySum;
+                    double room = capOf(l) - pay.get(l);
+                    double give = Math.min(share, room);
+                    pay.put(l, pay.get(l) + give);
+                    given += give;
+                    if (give >= room - 1e-9) full.add(l);
+                }
+                left -= given;
+                open.removeAll(full);
             }
         }
+        // generators on their own: more than their cap trips them
+        for (Map.Entry<Location, Double> e : demand.entrySet()) {
+            if (shared.contains(e.getKey())) continue;
+            if (e.getValue() > capOf(e.getKey()) + 1e-9) overloadNow.add(e.getKey());
+        }
         return pay;
+    }
+
+    /** Energy per second this generator can give (its tier's power cap; no cap = unlimited). */
+    private double capOf(Location loc) {
+        double cap = limits(generators.get(loc)).powerCap();
+        return cap <= 0 ? Double.MAX_VALUE / 16 : cap;
     }
 
     /** Transformers whose block is gone (in a loaded chunk, not being moved) are forgotten. */
@@ -987,26 +1834,39 @@ public final class GeneratorManager {
         return isManagedSpot(b);
     }
 
-    /** Only a Mk2's own lift may move it, and nothing moves its lift piston. */
+    /** Nothing moves a station, and only its own piston moves the ZPM on it. A ZPM on its own can't be moved. */
     public boolean blocksPiston(Block b, Block piston) {
-        if (isManagedSpot(b) || mk2OfLift(b) != null) return true;
-        if (isGenerator(b) && isMk2(read(b))) {
-            Block lift = liftPiston(b);
-            return lift != null && !lift.equals(piston);
+        if (isManagedSpot(b)) return true;
+        if (isPlacedZpm(b)) {
+            Location st = stationUnder(b.getLocation());
+            return st == null || !st.equals(piston.getLocation());
         }
-        return false;
+        return stationOf(b) != null;
     }
 
     /**
-     * Takes a generator apart and returns its item (Mk1 or Mk2, with its fuel and zone). A Mk2 loses its
-     * lift too. Fuel in the tank is dropped; the generator block itself is left for the caller.
+     * Takes a generator apart and returns its item (with its fuel, zone, and a prototype's wear). A station's
+     * blocks are removed, and the ZPM on it drops with its charge. Fuel in the tank is dropped; any other
+     * generator block is left for the caller.
      */
     public ItemStack dismantle(Block gen) {
         State s = read(gen);
-        boolean isMk2 = isMk2(s);
-        if (isMk2) removeLift(gen);
+        if (isZpm(s)) {
+            Location core = plugged.get(gen.getLocation());
+            if (core != null) {
+                ItemStack item = takeCore(core.getBlock());
+                core.getBlock().setType(Material.AIR, false);
+                gen.getWorld().dropItemNaturally(gen.getLocation().add(0.5, 0.5, 0.5), item);
+            }
+            removeLift(gen);
+            unregister(gen);
+            return createZpmItem(s.radius());
+        }
+        Tier tier = tierOf(s);
+        double w = wearOf(s.id());
+        int r = repairsOf(s.id());
         unregister(gen);
-        return isMk2 ? createMk2Item(s.fuel(), s.radius()) : createItem(s.fuel(), s.radius());
+        return createTierItem(tier, s.fuel(), s.radius(), w, r);
     }
 
     /**
@@ -1018,18 +1878,23 @@ public final class GeneratorManager {
     public void pistonMoved(List<Block> blocks, BlockFace dir) {
         Map<Location, State> gens = new HashMap<>();
         Map<Location, Transformer> trs = new HashMap<>();
+        Map<Location, Integer> cs = new HashMap<>();
         Map<Location, Location> moves = new HashMap<>();
         for (Block b : blocks) {
             Location from = b.getLocation();
             Location to = from.clone().add(dir.getModX(), dir.getModY(), dir.getModZ());
-            State s = b.getType() == BLOCK ? generators.remove(from) : null;
+            State s = isGenMaterial(b.getType()) ? generators.remove(from) : null;
             if (s != null) { gens.put(to, s); moves.put(from, to); }
             Transformer t = b.getType() == TRANSFORMER_BLOCK ? transformers.remove(from) : null;
             if (t != null) { trs.put(to, t); moves.put(from, to); }
+            Integer c = b.getType() == BLOCK ? zpms.remove(from) : null;
+            if (c != null) { cs.put(to, c); moves.put(from, to); }
         }
         if (moves.isEmpty()) return;
         generators.putAll(gens);
         transformers.putAll(trs);
+        zpms.putAll(cs);
+        plugged.replaceAll((station, core) -> moves.getOrDefault(core, core));
         long until = System.currentTimeMillis() + 1500;
         for (Location to : moves.values()) moving.put(to, until);
 
@@ -1107,9 +1972,14 @@ public final class GeneratorManager {
         return ids;
     }
 
-    /** "Mk1" or "Mk2". */
+    /** "Prototype", "Mk1", "Mk2" or "ZPM". */
     public String markOf(State s) {
-        return isMk2(s) ? "Mk2" : "Mk1";
+        if (isZpm(s) || isCore(s)) return "ZPM";
+        return switch (tierOf(s)) {
+            case PROTOTYPE -> "Prototype";
+            case MK2 -> "Mk2";
+            default -> "Mk1";
+        };
     }
 
     private boolean running(Location loc, State s) {
@@ -1126,7 +1996,7 @@ public final class GeneratorManager {
     /** Own draw of one generator: idle + its powered links (other plugins' blocks are charged through their load source). */
     private double ownLoad(World w, State s) {
         double per = linkLoad();
-        double load = idleLoad();
+        double load = isZpm(s) ? 0 : idleLoad(); // a ZPM loses nothing while it powers nothing
         for (BlockPos p : s.links()) {
             if (!w.isChunkLoaded(p.x() >> 4, p.z() >> 4)) continue;
             if (!loadSources.isEmpty() && isExternal(w.getBlockAt(p.x(), p.y(), p.z()))) continue;
@@ -1168,7 +2038,8 @@ public final class GeneratorManager {
         int minZ = ((Number) c.get("minZ")).intValue(), maxX = ((Number) c.get("maxX")).intValue();
         int maxY = ((Number) c.get("maxY")).intValue(), maxZ = ((Number) c.get("maxZ")).intValue();
         Predicate<Block> linkMatch = c.get("linkMatch") instanceof Predicate<?> p ? (Predicate<Block>) p : null;
-        Location best = payer(world, minX, minY, minZ, maxX, maxY, maxZ, linkMatch);
+        Location best = hostedPayer(world, linkMatch); // a generator inside the consumer's own block comes first
+        if (best == null) best = payer(world, minX, minY, minZ, maxX, maxY, maxZ, linkMatch);
         if (best != null) out.merge(best, load, Double::sum);
     }
 
@@ -1210,9 +2081,12 @@ public final class GeneratorManager {
     public int availableEnergy(World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
                                Predicate<Block> linkMatch) {
         if (world == null) return -1;
+        Location host = hostedPayer(world, linkMatch);
         Location loc = payer(world, minX, minY, minZ, maxX, maxY, maxZ, linkMatch);
-        if (loc == null) return -1;
-        return reachableEnergy(loc, generators.get(loc));
+        int inside = host == null ? -1 : hostedEnergy(host);
+        if (loc == null) return inside;
+        // a small generator can't do long jumps
+        return Math.max(inside, Math.min(reachableEnergy(loc, generators.get(loc)), jumpLimit(loc)));
     }
 
     /**
@@ -1222,9 +2096,17 @@ public final class GeneratorManager {
     public boolean drawEnergy(World world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
                               int amount, Predicate<Block> linkMatch) {
         if (world == null) return false;
+        // the generator inside the consumer's own block first; if it can't pay all of it, one that covers it
+        Location host = hostedPayer(world, linkMatch);
+        if (host != null && hostedEnergy(host) >= amount) {
+            if (amount > 0) takeEnergy(host, amount);
+            dirty = true;
+            return true;
+        }
         Location loc = payer(world, minX, minY, minZ, maxX, maxY, maxZ, linkMatch);
         if (loc == null) return false;
         if (amount <= 0) return true;
+        if (amount > jumpLimit(loc)) return false; // too much for this generator's tier in one go
         // the payer first, then the other generators on its transformer - in one-at-a-time mode the
         // generator whose turn it is goes first, so the waiting ones keep their crystals
         List<Location> from = new ArrayList<>();
@@ -1248,11 +2130,11 @@ public final class GeneratorManager {
     }
 
     /**
-     * Delivers up to this much energy from one generator (its burning item, then its tank). A Mk2 burns less
+     * Delivers up to this much energy from one generator (its burning item, then its tank). A ZPM burns less
      * fuel for it. Returns how much energy was delivered.
      */
     private int takeEnergy(Location loc, int amount) {
-        State s = generators.get(loc);
+        State s = hosted.containsKey(loc) ? hosted.get(loc) : generators.get(loc);
         if (s == null) return 0;
         double mult = burnMultiplier(s);
         int raw = (int) Math.ceil(amount * mult);
@@ -1262,7 +2144,8 @@ public final class GeneratorManager {
 
     /** Burns up to this much fuel from one generator. Returns how much. */
     private int burnRaw(Location loc, int amount) {
-        State s = generators.get(loc);
+        Map<Location, State> home = hosted.containsKey(loc) ? hosted : generators;
+        State s = home.get(loc);
         if (s == null) return 0;
         int need = amount;
         int buffer = s.fuel();
@@ -1273,7 +2156,8 @@ public final class GeneratorManager {
             buffer -= take;
             need -= take;
         }
-        generators.put(loc, s.withFuel(buffer));
+        home.put(loc, s.withFuel(buffer));
+        addWear(loc, s, amount - need);
         return amount - need;
     }
 
@@ -1350,6 +2234,7 @@ public final class GeneratorManager {
     /** pulse = true: pulse links. false: continuous links (kept powered). */
     public boolean isLinkable(Block b, boolean pulse) {
         Material m = b.getType();
+        if (stationOf(b) != null) return false; // a station's piston is no contraption
         if (m == Material.PISTON || m == Material.STICKY_PISTON) return true;
         if (pulse && (m == Material.CRAFTER || m == Material.DISPENSER || m == Material.DROPPER)) return true;
         if (!pulse && isExternal(b)) return true; // other plugins' blocks are continuous only
@@ -1398,20 +2283,28 @@ public final class GeneratorManager {
             Location l = e.getKey();
             // the running texture while it's on with energy left, the off texture otherwise
             String on = running(l, e.getValue()) ? "_on" : "";
-            if (!isMk2(e.getValue())) {
-                out.put(l.clone(), "generator" + on);
+            if (!isZpm(e.getValue())) {
+                Tier tier = tierOf(e.getValue());
+                if (tier == Tier.MK2) out.put(l.clone(), "generator_mk2" + on);
+                else if (tier == Tier.MK1) out.put(l.clone(), "generator" + on);
+                else out.put(l.clone(), "generator_prototype" + on); // (without the skin: its copper stage)
                 continue;
             }
-            out.put(l.clone(), "generator_mk2" + on);
             if (l.getWorld() == null || !l.isChunkLoaded()) continue;
-            Block piston = liftPiston(l.getBlock()); // its lift: one piston, or base + head while extended
-            if (piston == null) continue;
+            Block piston = l.getBlock(); // the station: one piston, or base + head while extended
             if (isLiftPiston(piston, true)) {
-                out.put(piston.getLocation(), "mk2_piston_base");
-                out.put(piston.getRelative(BlockFace.UP).getLocation(), "mk2_piston_head");
-            } else {
-                out.put(piston.getLocation(), "mk2_piston");
+                out.put(l.clone(), "zpm_piston_base");
+                out.put(piston.getRelative(BlockFace.UP).getLocation(), "zpm_piston_head");
+            } else if (isLiftPiston(piston, false)) {
+                out.put(l.clone(), "zpm_piston");
             }
+        }
+        for (Map.Entry<Location, Integer> e : zpms.entrySet()) {
+            Location st = stationUnder(e.getKey());
+            State s = st == null ? null : generators.get(st);
+            int charge = s != null ? s.fuel() : e.getValue();
+            out.put(e.getKey().clone(), charge <= 0 ? "zpm_depleted"
+                    : s != null && running(st, s) ? "zpm_station_on" : "zpm_station");
         }
         for (Location l : transformers.keySet()) out.put(l.clone(), "transformer");
         return out;
@@ -1915,7 +2808,7 @@ public final class GeneratorManager {
             if (wantOn == s.active()) return;
             if (wantOn && !hasEnergy(gen.getLocation(), s)) {
                 setLeverPowered(lever, false);
-                p.sendActionBar(Component.text("No fuel. Put amethyst in the tank first.", NamedTextColor.RED));
+                p.sendActionBar(Component.text(noFuelMessage(s), NamedTextColor.RED));
                 return;
             }
             setActive(gen, wantOn);
@@ -2258,6 +3151,7 @@ public final class GeneratorManager {
         // 1) work out every running generator's load (idle + powered links + what other plugins charge to it)
         long nowMs = System.currentTimeMillis();
         moving.values().removeIf(t -> t < nowMs);
+        dropVanishedZpms();
         Map<Location, Double> external = externalLoads();
         Map<Location, Double> demand = new HashMap<>();
         for (Iterator<Map.Entry<Location, State>> it = generators.entrySet().iterator(); it.hasNext(); ) {
@@ -2268,15 +3162,18 @@ public final class GeneratorManager {
             if (w == null) { it.remove(); dirty = true; continue; }
             if (!w.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) continue;
             if (moving.containsKey(loc)) continue; // a piston is moving it right now
-            if (loc.getBlock().getType() != BLOCK) { // the block vanished some other way
+            if (!isGenerator(loc.getBlock())) { // the block vanished some other way
                 it.remove();
+                Location core = plugged.remove(loc); // a station's ZPM keeps its charge
+                if (core != null) zpms.put(core, s.fuel());
                 dirty = true;
                 for (BlockPos pos : s.links()) releaseTarget(w, pos);
                 dropTank(loc, s.id());
                 leaveTransformer(s.id());
-                mk2.remove(s.id());
+                forget(s.id());
                 continue;
             }
+            if (isPrototype(s)) showStage(loc, wearOf(s.id()));
             // after a server start: put every linked block in the state it should have (closed doors for off
             // contraptions, etc.). Toggled-on states are not kept over a restart, so contraptions start off.
             for (BlockPos pos : s.links()) {
@@ -2285,7 +3182,7 @@ public final class GeneratorManager {
                 applyTarget(w, s, pos, false);
                 synced.add(tl);
             }
-            if (isMk2(s)) updateLift(loc, s);
+            if (isZpm(s)) updateLift(loc, s);
             if (!s.active()) {
                 lastLoad.remove(s.id());
                 lastDemand.remove(s.id());
@@ -2294,6 +3191,7 @@ public final class GeneratorManager {
             demand.put(loc, ownLoad(w, s) + external.getOrDefault(loc, 0.0));
         }
         dropVanishedTransformers();
+        tickHosted(external);
 
         // 2) who pays: itself, or its transformer's generators (balanced or one at a time)
         Map<Location, Double> charge = shareLoads(demand);
@@ -2305,7 +3203,8 @@ public final class GeneratorManager {
             if (need0 == null) continue;
             State s = entry.getValue();
             World w = loc.getWorld();
-            double pay = charge.getOrDefault(loc, 0.0) * burnMultiplier(s); // a Mk2 burns less for the same load
+            boolean over = overloadNow.contains(loc); // asked for more than its power cap: it trips, nothing burns
+            double pay = over ? 0.0 : charge.getOrDefault(loc, 0.0) * burnMultiplier(s); // a ZPM station takes less for the same load
             lastDemand.put(s.id(), need0);
             lastLoad.put(s.id(), pay);
             double carry = drainCarry.getOrDefault(s.id(), 0.0) + pay;
@@ -2313,6 +3212,7 @@ public final class GeneratorManager {
             drainCarry.put(s.id(), carry - need);
             int buffer = s.fuel();
             boolean empty = buffer <= 0 && tankSeconds(s.id()) <= 0;
+            int needed = need;
             while (need > 0 && !empty) {
                 if (buffer <= 0) buffer = consumeOne(s.id()); // light the next item from the tank
                 if (buffer <= 0) { empty = true; break; }
@@ -2323,26 +3223,44 @@ public final class GeneratorManager {
             State ns = s.withFuel(Math.max(0, buffer));
             entry.setValue(ns);
             dirty = true;
-            if (!hasEnergy(loc, ns)) { // its tank is empty and no transformer carries it: switch everything off
-                State off = ns.withFuel(0).withActive(false);
+            addWear(loc, ns, needed - need);
+            if (over) {
+                overloaded.add(s.id());
+                World ow = loc.getWorld();
+                ow.spawnParticle(Particle.LARGE_SMOKE, loc.clone().add(0.5, 1.1, 0.5), 15, 0.3, 0.2, 0.3, 0.02);
+                ow.playSound(loc, Sound.BLOCK_REDSTONE_TORCH_BURNOUT, 1f, 0.7f);
+                Limits lim = limits(s);
+                tellNear(loc, titleOf(s) + " #" + s.id() + " overloaded: its devices need " + String.format("%.1f", need0)
+                        + " energy/s, it can give " + num(lim.powerCap()) + ". It switched off - link fewer things, "
+                        + "share the load on a transformer, or upgrade it.", NamedTextColor.RED);
+            }
+            if (over || !hasEnergy(loc, ns)) { // overloaded, or its tank is empty and no transformer carries it: switch everything off
+                State off = ns.withActive(false); // what is left (a ZPM's charge!) stays when it only overloaded
                 entry.setValue(off);
                 lastLoad.remove(s.id());
                 lastDemand.remove(s.id());
                 drainCarry.remove(s.id());
                 applyLinks(w, off, false);
                 syncLevers(loc.getBlock(), false);
-                if (isMk2(off)) updateLift(loc, off); // ran dry: up it goes
+                if (isZpm(off)) {
+                    updateLift(loc, off); // up it goes
+                    if (off.fuel() <= 0) depleted(loc, off);
+                }
                 continue;
             }
             applyLinks(w, ns, true);
             if (pulseNow) pulse(w, ns);
-            w.spawnParticle(Particle.END_ROD, loc.clone().add(0.5, 1.3, 0.5), 1, 0.2, 0.1, 0.2, 0.0);
+            w.spawnParticle(Particle.END_ROD, plugged.getOrDefault(loc, loc).clone().add(0.5, 1.3, 0.5), 1, 0.2, 0.1, 0.2, 0.0);
         }
 
         // 2) keep open generator menus up to date
         for (Player p : Bukkit.getOnlinePlayers()) {
             if (p.getOpenInventory().getTopInventory().getHolder(false) instanceof GeneratorGui gui) {
                 Location gl = gui.location();
+                if (gui.hosted()) {
+                    if (hosted.containsKey(gl)) gui.refresh(hosted.get(gl), this);
+                    continue;
+                }
                 World w = gl.getWorld();
                 if (w == null || !w.isChunkLoaded(gl.getBlockX() >> 4, gl.getBlockZ() >> 4)) continue;
                 Block gb = gl.getBlock();
@@ -2397,11 +3315,34 @@ public final class GeneratorManager {
 
     // ---------- persistence ----------
     public void load() {
+        boolean oldStations = false;
         if (file.exists()) {
             YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
+            oldStations = !yaml.isSet("zpms") && !yaml.getIntegerList("mk2").isEmpty();
             nextId = Math.max(1, yaml.getInt("next-id", 1));
-            mk2.clear();
-            mk2.addAll(yaml.getIntegerList("mk2"));
+            zpm.clear();
+            zpm.addAll(yaml.getIntegerList("mk2")); // the Ancient ZPM Power Stations (they were the first Mk2)
+            tiers.clear();
+            for (String t : yaml.getStringList("tiers")) { // id:prototype / id:mk2
+                String[] kv = t.split(":");
+                if (kv.length != 2) continue;
+                try {
+                    int id = Integer.parseInt(kv[0]);
+                    if (kv[1].equals("prototype")) tiers.put(id, Tier.PROTOTYPE);
+                    else if (kv[1].equals("mk2")) tiers.put(id, Tier.MK2);
+                } catch (NumberFormatException ignored) { }
+            }
+            wear.clear();
+            repairs.clear();
+            for (String t : yaml.getStringList("prototype-wear")) { // id:wear:repairs
+                String[] kv = t.split(":");
+                if (kv.length != 3) continue;
+                try {
+                    int id = Integer.parseInt(kv[0]);
+                    wear.put(id, Double.parseDouble(kv[1]));
+                    repairs.put(id, Integer.parseInt(kv[2]));
+                } catch (NumberFormatException ignored) { }
+            }
             for (String entry : yaml.getStringList("generators")) {
                 // world,x,y,z,fuel,active,radius,links,id,pulseLinks,gates  (older saves have fewer fields)
                 String[] p = entry.split(",", -1);
@@ -2424,6 +3365,51 @@ public final class GeneratorManager {
                             Integer.parseInt(p[6]), links, pulseLinks, gates));
                     nextId = Math.max(nextId, id + 1);
                 } catch (RuntimeException ignored) { }
+            }
+            // generators inside another plugin's block: world,x,y,z,fuel,radius,id
+            hosted.clear();
+            hostedElsewhere.clear();
+            for (String entry : yaml.getStringList("hosted")) {
+                String[] p = entry.split(",", -1);
+                if (p.length != 7) continue;
+                World w = Bukkit.getWorld(p[0]);
+                if (w == null) { hostedElsewhere.add(entry); continue; }
+                try {
+                    int id = Integer.parseInt(p[6]);
+                    hosted.put(new Location(w, Integer.parseInt(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3])),
+                            new State(id, Integer.parseInt(p[4]), true, Integer.parseInt(p[5]), Set.of(), Set.of(), Map.of()));
+                    nextId = Math.max(nextId, id + 1);
+                } catch (RuntimeException ignored) { }
+            }
+            cores.clear();
+            cores.addAll(yaml.getIntegerList("hosted-zpms"));
+            // placed ZPMs: world,x,y,z,charge,station y ("" = not plugged in)
+            zpms.clear();
+            plugged.clear();
+            zpmsElsewhere.clear();
+            for (String entry : yaml.getStringList("zpms")) {
+                String[] p = entry.split(",", -1);
+                if (p.length != 6) continue;
+                World w = Bukkit.getWorld(p[0]);
+                if (w == null) { zpmsElsewhere.add(entry); continue; }
+                try {
+                    Location l = new Location(w, Integer.parseInt(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3]));
+                    zpms.put(l, Integer.parseInt(p[4]));
+                    if (p[5].isEmpty()) continue;
+                    Location st = new Location(w, l.getBlockX(), Integer.parseInt(p[5]), l.getBlockZ());
+                    if (isZpm(generators.get(st))) plugged.put(st, l);
+                } catch (RuntimeException ignored) { }
+            }
+            refunds.clear();
+            ConfigurationSection back = yaml.getConfigurationSection("refunds");
+            if (back != null) {
+                for (String id : back.getKeys(false)) {
+                    List<ItemStack> items = new ArrayList<>();
+                    for (Object o : back.getList(id, List.of())) if (o instanceof ItemStack it) items.add(it);
+                    try {
+                        refunds.put(Integer.parseInt(id), items);
+                    } catch (NumberFormatException ignored) { }
+                }
             }
             // redstone blocks that keep pistons etc. powered: world,tx,ty,tz,sx,sy,sz
             for (String entry : yaml.getStringList("power-spots")) {
@@ -2500,6 +3486,21 @@ public final class GeneratorManager {
                 }
             }
         }
+        if (oldStations) {
+            for (File f : new File[]{file, tanksFile}) { // the old data, just in case
+                if (!f.exists()) continue;
+                try {
+                    java.nio.file.Files.copy(f.toPath(), new File(f.getParentFile(), f.getName() + ".before-zpm").toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException ex) {
+                    plugin.getLogger().log(Level.WARNING, "Could not back up " + f.getName(), ex);
+                }
+            }
+            convertOldStations();
+            save();
+            plugin.getLogger().info("ZPM stations run on a ZPM now: " + zpms.size() + " station(s) got a full one, and "
+                    + "their crystals are waiting inside. The old data is in generators.yml.before-zpm.");
+        }
     }
 
     private Set<BlockPos> parseLinks(String field) {
@@ -2560,8 +3561,37 @@ public final class GeneratorManager {
         }
         YamlConfiguration yaml = new YamlConfiguration();
         yaml.set("next-id", nextId);
-        yaml.set("mk2", new ArrayList<>(mk2));
+        yaml.set("mk2", new ArrayList<>(zpm));
+        List<String> tierList = new ArrayList<>();
+        for (Map.Entry<Integer, Tier> e : tiers.entrySet()) tierList.add(e.getKey() + ":" + tierKey(e.getValue()));
+        yaml.set("tiers", tierList);
+        List<String> wearList = new ArrayList<>();
+        for (Map.Entry<Integer, Double> e : wear.entrySet()) {
+            wearList.add(e.getKey() + ":" + e.getValue() + ":" + repairsOf(e.getKey()));
+        }
+        yaml.set("prototype-wear", wearList);
         yaml.set("generators", out);
+        List<String> hostedList = new ArrayList<>(hostedElsewhere);
+        for (Map.Entry<Location, State> en : hosted.entrySet()) {
+            Location l = en.getKey();
+            State s = en.getValue();
+            if (l.getWorld() == null) continue;
+            hostedList.add(l.getWorld().getName() + "," + l.getBlockX() + "," + l.getBlockY() + "," + l.getBlockZ()
+                    + "," + s.fuel() + "," + s.radius() + "," + s.id());
+        }
+        yaml.set("hosted", hostedList);
+        yaml.set("hosted-zpms", new ArrayList<>(cores));
+        List<String> zpmList = new ArrayList<>(zpmsElsewhere);
+        for (Map.Entry<Location, Integer> en : zpms.entrySet()) {
+            Location l = en.getKey();
+            if (l.getWorld() == null) continue;
+            Location st = stationUnder(l);
+            State s = st == null ? null : generators.get(st);
+            zpmList.add(l.getWorld().getName() + "," + l.getBlockX() + "," + l.getBlockY() + "," + l.getBlockZ()
+                    + "," + (s != null ? s.fuel() : en.getValue()) + "," + (st != null ? st.getBlockY() : ""));
+        }
+        yaml.set("zpms", zpmList);
+        for (Map.Entry<Integer, List<ItemStack>> en : refunds.entrySet()) yaml.set("refunds." + en.getKey(), en.getValue());
         yaml.set("power-spots", spotList);
         yaml.set("pulse-blocks", pulseList);
         List<String> manualOnList = new ArrayList<>();

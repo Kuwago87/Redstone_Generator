@@ -1,5 +1,5 @@
 name: 'RedstoneGenerator'
-version: '1.4.0'
+version: '1.5.0'
 main: 'me.tony.redstonegenerator.RedstoneGeneratorPlugin'
 api-version: '26.3'
 softdepend: [AetheriusCore, AethieusCore]
@@ -7,7 +7,7 @@ description: 'Amethyst-fuelled redstone generator block that powers linked contr
 commands:
   rgen:
     description: 'Redstone generator admin command'
-    usage: '/rgen give [mk1|mk2|transformer|ancient_panel|orange_panel] [player]'
+    usage: '/rgen give [prototype|mk1|mk2|zpm|zpm_station|transformer|ancient_panel|orange_panel] [player]'
     permission: 'redstonegenerator.admin'
 permissions:
   redstonegenerator.admin:
